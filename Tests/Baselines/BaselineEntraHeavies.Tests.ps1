@@ -12,7 +12,7 @@ BeforeAll {
     function New-GraphGetRequest { param($uri, $tenantid, $AsApp) }
     function New-GraphPostRequest { param($uri, $tenantid, $type, $body, $AsApp, $ContentType, $scope) }
     function Set-CIPPRegistrationCampaign { param($Tenant, $State, $TargetedAuthenticationMethod, $SnoozeDurationInDays, $EnforceRegistrationAfterAllowedSnoozes, $IncludeTargets, $ExcludeTargets, $APIName) }
-    function Set-CIPPAuthenticationPolicy { param($Tenant, $APIName, $AuthenticationMethodId, [bool]$Enabled, $GroupIds, $MicrosoftAuthenticatorSoftwareOathEnabled, $MicrosoftAuthenticatorDisplayAppInfo, $MicrosoftAuthenticatorDisplayLocation, $MicrosoftAuthenticatorCompanionApp, $TAPisUsableOnce, $TAPDefaultLifeTime, $TAPMinimumLifetime, $TAPMaximumLifetime, $TAPDefaultLength, $QRCodeLifetimeInDays, $QRCodePinLength, $EmailAllowExternalIdToUseEmailOtp, $EmailExcludeGroupIds) }
+    function Set-CIPPAuthenticationPolicy { param($Tenant, $APIName, $AuthenticationMethodId, [bool]$Enabled, $GroupIds, $MicrosoftAuthenticatorSoftwareOathEnabled, $MicrosoftAuthenticatorDisplayAppInfo, $MicrosoftAuthenticatorDisplayLocation, $MicrosoftAuthenticatorCompanionApp, $TAPisUsableOnce, $TAPDefaultLifeTime, $TAPMinimumLifetime, $TAPMaximumLifetime, $TAPDefaultLength, $QRCodeLifetimeInDays, $QRCodePinLength, $EmailAllowExternalIdToUseEmailOtp, $ExcludeGroupIds, $PasswordAllowChangeAfterSecureSignIn) }
 
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Get-CIPPIntuneCompareExclusions.ps1')
     . (Join-Path $script:RepoRoot 'Modules/CIPPCore/Public/Compare-CIPPIntuneObject.ps1')
@@ -72,6 +72,37 @@ Describe 'Get-CIPPBaselineNudgeMFAState' {
         $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ state = 'enabled'; snoozeDurationInDays = 1; enforceRegistrationAfterAllowedSnoozes = $true; includeTargets = 'Nonexistent Group' } }
         (Get-CIPPBaselineNudgeMFAState -Item $Item -TenantFilter $script:Tenant).Current | Should -BeNullOrEmpty
     }
+
+    It 'an exact group name match excludes groups that only share its prefix' {
+        Mock New-CIPPDbRequest {
+            if ($Type -eq 'AuthenticationMethodsPolicy') { @($script:Campaign | ConvertTo-Cached) } else { @(@{ id = 'g1'; displayName = 'All Staff' }, @{ id = 'g2'; displayName = 'All Staff Devices' } | ConvertTo-Cached) }
+        }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ state = 'enabled'; snoozeDurationInDays = 1; enforceRegistrationAfterAllowedSnoozes = $true; includeTargets = 'All Staff,' } }
+        (Get-CIPPBaselineNudgeMFAState -Item $Item -TenantFilter $script:Tenant).Expected.includeTargetIds | Should -Be @('g1')
+        $Item.Variables.includeTargets = 'All'
+        (Get-CIPPBaselineNudgeMFAState -Item $Item -TenantFilter $script:Tenant).Expected.includeTargetIds | Should -Be @('g1', 'g2')
+    }
+
+    It 'resolves each entry of a list variable expanded to an array' {
+        Mock New-CIPPDbRequest {
+            if ($Type -eq 'AuthenticationMethodsPolicy') { @($script:Campaign | ConvertTo-Cached) } else { @(@{ id = 'g1'; displayName = 'Sales Execs' }, @{ id = 'g2'; displayName = 'Break Glass' } | ConvertTo-Cached) }
+        }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ state = 'enabled'; excludeTargets = @('Sales Execs', 'Break Glass') } }
+        $Prepared = Get-CIPPBaselineNudgeMFAState -Item $Item -TenantFilter $script:Tenant
+        $Prepared.Expected.excludeTargetIds | Should -Be @('g1', 'g2')
+    }
+
+    It 'does not grade snooze settings Microsoft forces while the campaign is Microsoft managed' {
+        $Managed = @{ registrationEnforcement = @{ authenticationMethodsRegistrationCampaign = @{
+                    state = 'default'; snoozeDurationInDays = 1; enforceRegistrationAfterAllowedSnoozes = $false
+                    includeTargets = @(@{ id = 'all_users'; targetType = 'group'; targetedAuthenticationMethod = 'microsoftAuthenticator' })
+                    excludeTargets = @()
+                } } }
+        Mock New-CIPPDbRequest { @($Managed | ConvertTo-Cached) }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ state = 'default'; snoozeDurationInDays = 7; enforceRegistrationAfterAllowedSnoozes = $true } }
+        $Prepared = Get-CIPPBaselineNudgeMFAState -Item $Item -TenantFilter $script:Tenant
+        (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -Be 0
+    }
 }
 
 Describe 'Get-CIPPBaselineAuthenticationMethodsState' {
@@ -120,6 +151,44 @@ Describe 'Get-CIPPBaselineAuthenticationMethodsState' {
         $Prepared.Current.remediationSets[0].Params.Enabled | Should -BeFalse
     }
 
+    It 'grades and remediates the exclude group on methods other than Email' {
+        Mock New-CIPPDbRequest {
+            if ($Type -eq 'AuthenticationMethodsPolicy') { @($script:AuthPolicy | ConvertTo-Cached) } else { @(@{ id = 'g-admins'; displayName = 'Admins' } | ConvertTo-Cached) }
+        }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ SMSEnabled = $true; SMSExcludeGroup = 'Admins' } }
+        $Prepared = Get-CIPPBaselineAuthenticationMethodsState -Item $Item -TenantFilter $script:Tenant
+        $Prepared.Current.methodsOutOfPolicy | Should -Match 'SMS: excludeTargets'
+        $Prepared.Current.remediationSets[0].Params.ExcludeGroupIds | Should -Be @('g-admins')
+    }
+
+    It 'leaves the include targets alone when the target group does not resolve' {
+        $PilotPolicy = @{ authenticationMethodConfigurations = @(
+                @{ id = 'Sms'; state = 'disabled'; includeTargets = @(@{ id = 'g-pilot'; targetType = 'group' }) }
+            ) }
+        Mock New-CIPPDbRequest {
+            if ($Type -eq 'AuthenticationMethodsPolicy') { @($PilotPolicy | ConvertTo-Cached) } else { @(@{ id = 'g-pilot'; displayName = 'CIPPTestPilot' } | ConvertTo-Cached) }
+        }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ SMSEnabled = $true; SMSGroup = 'CIPPTestMissing' } }
+        $Prepared = Get-CIPPBaselineAuthenticationMethodsState -Item $Item -TenantFilter $script:Tenant
+        $Prepared.Current.remediationSets[0].Params.Enabled | Should -BeTrue
+        $Prepared.Current.remediationSets[0].Params.Keys | Should -Not -Contain 'GroupIds'
+    }
+
+    It 'targets the resolved group, or all users when no group is set' {
+        $PilotPolicy = @{ authenticationMethodConfigurations = @(
+                @{ id = 'Sms'; state = 'disabled'; includeTargets = @(@{ id = 'all_users'; targetType = 'group' }) }
+                @{ id = 'Voice'; state = 'disabled'; includeTargets = @(@{ id = 'g-pilot'; targetType = 'group' }) }
+            ) }
+        Mock New-CIPPDbRequest {
+            if ($Type -eq 'AuthenticationMethodsPolicy') { @($PilotPolicy | ConvertTo-Cached) } else { @(@{ id = 'g-pilot'; displayName = 'CIPPTestPilot' } | ConvertTo-Cached) }
+        }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ SMSEnabled = $true; SMSGroup = 'CIPPTestPilot'; VoiceEnabled = $true } }
+        $Prepared = Get-CIPPBaselineAuthenticationMethodsState -Item $Item -TenantFilter $script:Tenant
+        $Sets = $Prepared.Current.remediationSets
+        $Sets.Where({ $_.Label -eq 'SMS' })[0].Params.GroupIds | Should -Be @('g-pilot')
+        $Sets.Where({ $_.Label -eq 'Voice Call' })[0].Params.GroupIds | Should -Be @('all_users')
+    }
+
     It 'writes each drifted method through the shared policy helper, compliant ones untouched' {
         Mock Set-CIPPAuthenticationPolicy { }
         $Current = [PSCustomObject]@{ remediationSets = @([PSCustomObject]@{ Label = 'SMS'; Params = @{ AuthenticationMethodId = 'SMS'; Enabled = $false } }) }
@@ -151,6 +220,51 @@ Describe 'Get-CIPPBaselineAuthenticationMethodsState' {
         $Prepared.Current.remediationSets[0].Params.TAPDefaultLength | Should -Be 8
     }
 
+    It 'a baseline saved before the Password variable existed never grades Password' {
+        # The tenant has the setting ON; an existing baseline has no opinion about it, so the
+        # result must be what it was before the variable was added - no drift, no write.
+        $PasswordPolicy = @{ authenticationMethodConfigurations = @(
+                @{ id = 'Sms'; state = 'enabled'; includeTargets = @(@{ id = 'all_users'; targetType = 'group' }) }
+                @{ id = 'Password'; state = 'enabled'; allowPasswordChangeAfterSecureSignIn = $true }
+            ) }
+        Mock New-CIPPDbRequest { @($PasswordPolicy | ConvertTo-Cached) }
+        foreach ($Variables in @(
+                [PSCustomObject]@{ SMSEnabled = $true }
+                [PSCustomObject]@{ SMSEnabled = $true; PasswordChangeAfterSecureSignIn = '' }
+            )) {
+            $Prepared = Get-CIPPBaselineAuthenticationMethodsState -Item ([PSCustomObject]@{ Variables = $Variables }) -TenantFilter $script:Tenant
+            @($Prepared.Current.methodsOutOfPolicy).Count | Should -Be 0
+            @($Prepared.Current.remediationSets).Count | Should -Be 0
+        }
+        # Nothing configured at all still short-circuits exactly as before.
+        $Empty = Get-CIPPBaselineAuthenticationMethodsState -Item ([PSCustomObject]@{ Variables = [PSCustomObject]@{} }) -TenantFilter $script:Tenant
+        $Empty.Current | Should -BeNullOrEmpty
+    }
+
+    It 'grades the Password setting alone and carries only that setting for the write' {
+        # No method is configured: the Password variable on its own must still grade, and the
+        # remediation set may carry neither targeting nor a state the operator never chose.
+        $PasswordPolicy = @{ authenticationMethodConfigurations = @(
+                @{ id = 'Password'; state = 'enabled'; allowPasswordChangeAfterSecureSignIn = $false }
+            ) }
+        Mock New-CIPPDbRequest { @($PasswordPolicy | ConvertTo-Cached) }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ PasswordChangeAfterSecureSignIn = 'true' } }
+        $Prepared = Get-CIPPBaselineAuthenticationMethodsState -Item $Item -TenantFilter $script:Tenant
+        $Prepared.Current.methodsOutOfPolicy | Should -Match 'Password: allowPasswordChangeAfterSecureSignIn'
+        @($Prepared.Current.remediationSets).Count | Should -Be 1
+        $Params = $Prepared.Current.remediationSets[0].Params
+        $Params.AuthenticationMethodId | Should -Be 'Password'
+        $Params.PasswordAllowChangeAfterSecureSignIn | Should -BeTrue
+        $Params.Keys | Should -Not -Contain 'GroupIds'
+        $Params.Keys | Should -Not -Contain 'ExcludeGroupIds'
+
+        # Compliant when the tenant already matches; a missing preview property reads as off.
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ PasswordChangeAfterSecureSignIn = 'false' } }
+        $Prepared = Get-CIPPBaselineAuthenticationMethodsState -Item $Item -TenantFilter $script:Tenant
+        @($Prepared.Current.methodsOutOfPolicy).Count | Should -Be 0
+        (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -Be 0
+    }
+
     It 'grades blank QRCodePin settings as the defaults, never 0' {
         $QrPolicy = @{ authenticationMethodConfigurations = @(
                 @{ id = 'QRCodePin'; state = 'enabled'; standardQRCodeLifetimeInDays = 365; pinLength = 8; includeTargets = @(@{ id = 'all_users'; targetType = 'group' }) }
@@ -174,12 +288,30 @@ Describe 'Get-CIPPBaselineFIDO2PasskeyProfilesState' {
 
     It 'grades the DEFAULT profile only - operator profiles are never graded' {
         # The operator profile (p-other) differs on every field; only the default profile
-        # participates. Note enforcementType grades even while restrictions are off - the
-        # classic graded the dormant field, and Graph defaults it to 'block'.
+        # participates.
         Mock New-CIPPDbRequest { @($script:Fido2 | ConvertTo-Cached) }
         $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ PasskeyTypes = 'deviceBound'; AttestationEnforcement = 'registrationOnly'; EnforceKeyRestrictions = $false; EnforcementType = 'block' } }
         $Prepared = Get-CIPPBaselineFIDO2PasskeyProfilesState -Item $Item -TenantFilter $script:Tenant
         (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -Be 0
+    }
+
+    It 'does not grade the hidden restriction type while restrictions are off (#1166)' {
+        Mock New-CIPPDbRequest { @($script:Fido2 | ConvertTo-Cached) }
+        $Item = [PSCustomObject]@{ Variables = [PSCustomObject]@{ PasskeyTypes = 'deviceBound'; AttestationEnforcement = 'registrationOnly'; EnforceKeyRestrictions = $false } }
+        $Prepared = Get-CIPPBaselineFIDO2PasskeyProfilesState -Item $Item -TenantFilter $script:Tenant
+        (Get-Verdict -Expected $Prepared.Expected -Current $Prepared.Current).Count | Should -Be 0
+    }
+
+    It 'keeps the tenant restriction type when writing with restrictions off' {
+        Mock New-GraphPostRequest { $script:capturedBody = $body }
+        $Current = [PSCustomObject]@{
+            defaultProfileId = 'p-default'
+            enforcementType  = 'block'
+            allProfiles      = @($script:Fido2.passkeyProfiles | ConvertTo-Cached)
+        }
+        Invoke-CIPPBaselineFIDO2PasskeyProfiles -Remediate ([PSCustomObject]@{ passkeyTypes = 'synced'; attestationEnforcement = 'disabled'; enforceKeyRestrictions = $false; enforcementType = '' }) -TenantFilter $script:Tenant -Current $Current
+        $Default = @(($script:capturedBody | ConvertFrom-Json).passkeyProfiles) | Where-Object { $_.id -eq 'p-default' }
+        $Default.keyRestrictions.enforcementType | Should -Be 'block'
     }
 
     It 'refuses key restrictions with no AAGUIDs once Microsoft passkeys are opted out - allow mode would lock every authenticator out' {

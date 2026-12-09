@@ -17,13 +17,13 @@ function Push-CIPPTest {
             $ScriptGuid = $TestId -replace '^CustomScript-', ''
             Write-Information "Executing Invoke-CippTestCustomScripts for $TenantFilter (ScriptGuid: $ScriptGuid)"
             Invoke-CippTestCustomScripts -Tenant $TenantFilter -ScriptGuid $ScriptGuid
-            Write-Host "Returning true, test has run for $tenantFilter"
+            Write-Information "Returning true, test has run for $tenantFilter"
             return @{ testRun = $true }
         }
 
         $FunctionName = "Invoke-CippTest$TestId"
-        $TestCommand = Get-Command -Name $FunctionName -Module CIPPTests -ErrorAction SilentlyContinue
-        if (-not $TestCommand) { throw "Test function not found: $FunctionName" }
+        $TestCommand = $ExecutionContext.InvokeCommand.GetCommand($FunctionName, 'Function')
+        if ($TestCommand.ModuleName -ne 'CIPPTests') { throw "Test function not found: $FunctionName" }
 
         Write-Information "Executing $FunctionName for $TenantFilter"
         $TestResult = & $TestCommand -Tenant $TenantFilter

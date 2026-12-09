@@ -7,8 +7,7 @@ function Invoke-AddEdgeApp {
     #>
     [CmdletBinding()]
     param($Request, $TriggerMetadata)
-    $AllowedTenants = Test-CIPPAccess -Request $Request -TenantList
-    $Tenants = ($Request.Body.selectedTenants | Where-Object { $AllowedTenants -contains $_.customerId -or $AllowedTenants -contains 'AllTenants' }).defaultDomainName
+    $Tenants = (Resolve-CippBulkSelectedTenant -Request $Request -SelectedTenants $Request.Body.selectedTenants).defaultDomainName
     $Headers = $Request.Headers
     $APIName = $Request.Params.CIPPEndpoint
     if ('AllTenants' -in $Tenants) { $Tenants = (Get-Tenants).defaultDomainName }
@@ -28,7 +27,7 @@ function Invoke-AddEdgeApp {
                 if (-not $ObjBody) {
                     throw 'No Edge configuration could be built from the supplied settings.'
                 }
-                Write-Host ($ObjBody | ConvertTo-Json -Compress)
+                Write-Information ($ObjBody | ConvertTo-Json -Compress)
                 $EdgeAppID = New-GraphPostRequest -Uri 'https://graph.microsoft.com/beta/deviceAppManagement/mobileApps' -tenantid $Tenant -Body (ConvertTo-Json -InputObject $ObjBody -Depth 10) -Type POST
             } else {
                 "Edge deployment already exists for $($Tenant)"

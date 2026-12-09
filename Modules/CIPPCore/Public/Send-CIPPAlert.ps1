@@ -17,6 +17,9 @@ function Send-CIPPAlert {
         $RowKey = [string][guid]::NewGuid(),
         $Attachments,
         $AffectedUser,
+        # Device the alert is about: IntuneId and/or EntraDeviceId and/or SerialNumber, DisplayName. PSA extensions that
+        # can attach a device use it; the others ignore it.
+        $AffectedDevice,
         $PsaTicketPriority,
         $PSAReference,
         $PSATicketId,
@@ -39,7 +42,7 @@ function Send-CIPPAlert {
     if ($Type -eq 'push') {
         if ([string]::IsNullOrWhiteSpace($TargetUser)) { return 'No target user for push notification' }
         $SubTable = Get-CIPPTable -tablename 'PushSubscriptions'
-        $Subscriptions = @(Get-CIPPAzDataTableEntity @SubTable -Filter "PartitionKey eq '$TargetUser'")
+        $Subscriptions = @(Get-CIPPAzDataTableEntity @SubTable -Filter "PartitionKey eq '$(ConvertTo-CIPPODataFilterValue -Value $TargetUser)'")
         if ($Subscriptions.Count -eq 0) { return "No push devices registered for $TargetUser" }
 
         $Keys = Get-CIPPVapidKeys
@@ -74,7 +77,7 @@ function Send-CIPPAlert {
             }
         }
         $Summary = "Push sent to $Sent of $($Subscriptions.Count) device(s) for $TargetUser"
-        if ($Pruned) { $Summary += " ($Pruned expired subscription(s) removed)" }
+        if ($Pruned) { $Summary = "$Summary ($Pruned expired subscription(s) removed)" }
         return $Summary
     }
 
@@ -155,7 +158,7 @@ function Send-CIPPAlert {
                 $LogData = @{
                     Recipients = $Recipients
                 }
-                Write-LogMessage -API 'Webhook Alerts' -message "Sent an email alert: $Title" -tenant $TenantFilter -sev info -LogData $LogData
+                Write-LogMessage -API 'Webhook Alerts' -message "Sent an email alert: $Title" -tenant $TenantFilter -sev Info -LogData $LogData
                 return "Sent an email alert: $Title"
             }
 
@@ -211,7 +214,9 @@ function Send-CIPPAlert {
             }
         }
 
-        $WebhookAuthType = [string]$Config.webhookAuthType
+        # Stored webhook and Cloudflare credentials only go to the URL saved in notification settings.
+        $SendStoredCredentials = [string]::IsNullOrWhiteSpace($AltWebhook) -or $AltWebhook -eq $Config.webhook
+        $WebhookAuthType = if ($SendStoredCredentials) { [string]$Config.webhookAuthType } else { '' }
         switch ($WebhookAuthType.ToLowerInvariant()) {
             'bearer' {
                 $WebhookAuthToken = [string]$Config.webhookAuthToken
@@ -257,7 +262,7 @@ function Send-CIPPAlert {
                             }
                         }
                     } catch {
-                        Write-LogMessage -API 'Webhook Alerts' -message 'Webhook custom headers JSON is invalid. Continuing without custom auth headers.' -tenant $TenantFilter -sev warning
+                        Write-LogMessage -API 'Webhook Alerts' -message 'Webhook custom headers JSON is invalid. Continuing without custom auth headers.' -tenant $TenantFilter -sev Warning
                     }
                 }
             }
@@ -273,7 +278,7 @@ function Send-CIPPAlert {
             $Configuration = $null
         }
 
-        if ($Configuration.CFZTNA.WebhookEnabled -eq $true -and $Configuration.CFZTNA.Enabled -eq $true) {
+        if ($SendStoredCredentials -and $Configuration.CFZTNA.WebhookEnabled -eq $true -and $Configuration.CFZTNA.Enabled -eq $true) {
             $CFAPIKey = Get-ExtensionAPIKey -Extension 'CFZTNA'
             $RequestHeaders['CF-Access-Client-Id'] = $Configuration.CFZTNA.ClientId
             $RequestHeaders['CF-Access-Client-Secret'] = "$CFAPIKey"
@@ -313,6 +318,14 @@ function Send-CIPPAlert {
         try {
             if (![string]::IsNullOrWhiteSpace($Config.webhook) -or ![string]::IsNullOrWhiteSpace($AltWebhook)) {
                 $webhook = if ($AltWebhook) { $AltWebhook } else { $Config.webhook }
+                Assert-CIPPWebhookDestination -Uri $webhook
+                # Configured headers must not be able to pose as a signed-in user or a proxy to the receiver.
+                foreach ($HeaderName in @($RequestHeaders.Keys)) {
+                    if ($HeaderName -match '^(x-ms-client-principal|x-forwarded-|host$)') {
+                        $RequestHeaders.Remove($HeaderName)
+                        Write-LogMessage -API 'Webhook Alerts' -message "Webhook header '$HeaderName' is not allowed and was not sent." -tenant $TenantFilter -sev Warning
+                    }
+                }
                 if ($PSCmdlet.ShouldProcess($webhook, 'Sending webhook')) {
                     $RestMethod = @{
                         Uri                = $webhook
@@ -320,7 +333,11 @@ function Send-CIPPAlert {
                         ContentType        = 'application/json'
                         StatusCodeVariable = 'WebhookStatusCode'
                         SkipHttpErrorCheck = $true
+                        # Redirects are followed by hand below so every hop gets the destination check.
+                        MaximumRedirection      = 0
+                        ResponseHeadersVariable = 'WebhookResponseHeaders'
                     }
+                    $RedirectCount = 0
                     if ($RequestHeaders.Count -gt 0) {
                         $RestMethod['Headers'] = $RequestHeaders
                     }
@@ -328,58 +345,80 @@ function Send-CIPPAlert {
                     $RetryCount = 0
                     $RequestSuccessful = $false
                     do {
-                        switch -wildcard ($webhook) {
-                            '*webhook.office.com*' {
-                                if ($UseStandardizedWebhookSchema) {
-                                    $RestMethod['Body'] = $ReplacedContent
-                                    $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
-                                } else {
-                                    $TeamsBody = [PSCustomObject]@{
-                                        text = "You've setup your alert policies to be alerted whenever specific events happen. We've found some of these events in the log. <br><br>$ReplacedContent"
-                                    } | ConvertTo-Json -Compress
-                                    $RestMethod['Body'] = $TeamsBody
-                                    $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
-                                }
-                            }
-                            '*discord.com*' {
-                                if ($UseStandardizedWebhookSchema) {
-                                    $RestMethod['Body'] = $ReplacedContent
-                                    $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
-                                } else {
-                                    $DiscordBody = [PSCustomObject]@{
-                                        content = "You've setup your alert policies to be alerted whenever specific events happen. We've found some of these events in the log. ``````$ReplacedContent``````"
-                                    } | ConvertTo-Json -Compress
-                                    $RestMethod['Body'] = $DiscordBody
-                                    $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
-                                }
-                            }
-                            '*slack.com*' {
-                                if ($UseStandardizedWebhookSchema) {
-                                    $RestMethod['Body'] = $ReplacedContent
-                                    $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
-                                } else {
-                                    $SlackBlocks = Get-SlackAlertBlocks -JSONBody $JSONContent
-                                    if ($SlackBlocks.blocks) {
-                                        $SlackBody = $SlackBlocks | ConvertTo-Json -Depth 10 -Compress
+                        $ConnectionFailed = $false
+                        try {
+                            switch -wildcard ($webhook) {
+                                '*webhook.office.com*' {
+                                    if ($UseStandardizedWebhookSchema) {
+                                        $RestMethod['Body'] = $ReplacedContent
+                                        $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
                                     } else {
-                                        $SlackBody = [PSCustomObject]@{
-                                            text = "You've setup your alert policies to be alerted whenever specific events happen. We've found some of these events in the log. ``````$ReplacedContent``````"
+                                        $TeamsBody = [PSCustomObject]@{
+                                            text = "You've setup your alert policies to be alerted whenever specific events happen. We've found some of these events in the log. <br><br>$ReplacedContent"
                                         } | ConvertTo-Json -Compress
+                                        $RestMethod['Body'] = $TeamsBody
+                                        $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
                                     }
-                                    $RestMethod['Body'] = $SlackBody
+                                }
+                                '*discord.com*' {
+                                    if ($UseStandardizedWebhookSchema) {
+                                        $RestMethod['Body'] = $ReplacedContent
+                                        $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
+                                    } else {
+                                        $DiscordBody = [PSCustomObject]@{
+                                            content = "You've setup your alert policies to be alerted whenever specific events happen. We've found some of these events in the log. ``````$ReplacedContent``````"
+                                        } | ConvertTo-Json -Compress
+                                        $RestMethod['Body'] = $DiscordBody
+                                        $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
+                                    }
+                                }
+                                '*slack.com*' {
+                                    if ($UseStandardizedWebhookSchema) {
+                                        $RestMethod['Body'] = $ReplacedContent
+                                        $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
+                                    } else {
+                                        $SlackBlocks = Get-SlackAlertBlocks -JSONBody $JSONContent
+                                        if ($SlackBlocks.blocks) {
+                                            $SlackBody = $SlackBlocks | ConvertTo-Json -Depth 10 -Compress
+                                        } else {
+                                            $SlackBody = [PSCustomObject]@{
+                                                text = "You've setup your alert policies to be alerted whenever specific events happen. We've found some of these events in the log. ``````$ReplacedContent``````"
+                                            } | ConvertTo-Json -Compress
+                                        }
+                                        $RestMethod['Body'] = $SlackBody
+                                        $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
+                                    }
+                                }
+                                default {
+                                    $RestMethod['Body'] = $ReplacedContent
                                     $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
                                 }
                             }
-                            default {
-                                $RestMethod['Body'] = $ReplacedContent
-                                $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
+                            # Like the HTTP client would, 301-303 continue as a GET and 307/308 repeat the POST.
+                            while ($WebhookStatusCode -in 301, 302, 303, 307, 308 -and $RedirectCount -lt 3 -and ($RedirectTo = [string]($WebhookResponseHeaders.Location | Select-Object -First 1))) {
+                                $RedirectCount++
+                                $RestMethod.Uri = [uri]::new([uri]$RestMethod.Uri, $RedirectTo).AbsoluteUri
+                                Assert-CIPPWebhookDestination -Uri $RestMethod.Uri
+                                if ($WebhookStatusCode -in 307, 308) {
+                                    $WebhookResponse = Invoke-CIPPRestMethod @RestMethod
+                                } else {
+                                    $FollowUp = @{} + $RestMethod
+                                    $FollowUp.Method = 'GET'
+                                    $FollowUp.Remove('Body')
+                                    $FollowUp.Remove('ContentType')
+                                    $WebhookResponse = Invoke-CIPPRestMethod @FollowUp
+                                }
                             }
+                        } catch [System.Net.Http.HttpRequestException] {
+                            if ($RetryCount -ge $MaxRetries) { throw }
+                            $ConnectionFailed = $true
+                            $WebhookStatusCode = $null
                         }
-                        if ($WebhookStatusCode -eq 429) {
+                        if ($ConnectionFailed -or $WebhookStatusCode -eq 429 -or $WebhookStatusCode -ge 500) {
                             $RetryCount++
                             if ($RetryCount -le $MaxRetries) {
                                 $WaitSeconds = Get-Random -Minimum 2 -Maximum 5
-                                Write-LogMessage -API 'Webhook Alerts' -message "Webhook rate limited (429) for $webhook, retrying in $WaitSeconds seconds (attempt $RetryCount/$MaxRetries)" -tenant $TenantFilter -sev warning
+                                Write-LogMessage -API 'Webhook Alerts' -message "Webhook to $webhook failed with $($WebhookStatusCode ?? 'no response'), retrying in $WaitSeconds seconds (attempt $RetryCount/$MaxRetries)" -tenant $TenantFilter -sev Warning
                                 Start-Sleep -Seconds $WaitSeconds
                             }
                         } else {
@@ -393,21 +432,21 @@ function Send-CIPPAlert {
                     Response   = $WebhookResponse
                 }
                 if ($WebhookStatusCode -ge 200 -and $WebhookStatusCode -lt 300) {
-                    Write-LogMessage -API 'Webhook Alerts' -message "Sent Webhook alert $title to External webhook. Status code: $WebhookStatusCode" -tenant $TenantFilter -sev info -LogData $LogData
+                    Write-LogMessage -API 'Webhook Alerts' -message "Sent Webhook alert $title to External webhook. Status code: $WebhookStatusCode" -tenant $TenantFilter -sev Info -LogData $LogData
                     return "Sent webhook to $webhook with status code: $WebhookStatusCode"
                 } else {
-                    Write-LogMessage -API 'Webhook Alerts' -message "Webhook alert $title failed. $WebhookResponse" -tenant $TenantFilter -sev error -LogData $LogData
+                    Write-LogMessage -API 'Webhook Alerts' -message "Webhook alert $title failed. $WebhookResponse" -tenant $TenantFilter -sev Error -LogData $LogData
                     return "Error: Webhook returned status code $WebhookStatusCode for $webhook - Response: $WebhookResponse"
                 }
             } else {
-                Write-LogMessage -API 'Webhook Alerts' -message 'No webhook URL configured' -sev warning
+                Write-LogMessage -API 'Webhook Alerts' -message 'No webhook URL configured' -sev Warning
             }
 
         } catch {
             $ErrorObject = Get-CippException -Exception $_
             $ErrorObject | Add-Member -NotePropertyName WebhookUrl -NotePropertyValue ($Config.webhook ?? $AltWebhook) -Force
             Write-Information "Could not send alerts to webhook: $($_.Exception.Message)"
-            Write-LogMessage -API 'Webhook Alerts' -message "Could not send alerts to webhook: $($_.Exception.Message)" -tenant $TenantFilter -sev error -LogData $ErrorObject
+            Write-LogMessage -API 'Webhook Alerts' -message "Could not send alerts to webhook: $($_.Exception.Message)" -tenant $TenantFilter -sev Error -LogData $ErrorObject
             return "Error: Could not send alerts to webhook $($_.Exception.Message)"
         }
     }
@@ -452,6 +491,10 @@ function Send-CIPPAlert {
                     $UserLabel = if ($AffectedUser.UPN) { $AffectedUser.UPN } elseif ($AffectedUser.AzureOID) { "OID:$($AffectedUser.AzureOID)" } else { 'unknown' }
                     Write-Information "PSA alert AffectedUser: $UserLabel"
                 }
+                if ($AffectedDevice) {
+                    $Alert.AffectedDevice = $AffectedDevice
+                    Write-Information "PSA alert AffectedDevice: $($AffectedDevice.DisplayName ?? $AffectedDevice.SerialNumber ?? $AffectedDevice.IntuneId)"
+                }
                 if ($PsaTicketPriority) {
                     $Alert.PsaTicketPriority = $PsaTicketPriority
                     Write-Information "PSA alert priority override: $PsaTicketPriority"
@@ -464,7 +507,7 @@ function Send-CIPPAlert {
                     Write-LogMessage -API 'Webhook Alerts' -tenant $TenantFilter -message "PSA delivery failed for '$Title': $Failure" -sev Error
                     return "Error: $Failure"
                 }
-                Write-LogMessage -API 'Webhook Alerts' -tenant $TenantFilter -message "Sent PSA alert $title" -sev info
+                Write-LogMessage -API 'Webhook Alerts' -tenant $TenantFilter -message "Sent PSA alert $title" -sev Info
                 # Same shape as the email and webhook branches; the text carries the ticket id.
                 return "Sent PSA alert: $title$(if ($PsaResult) { " - $PsaResult" })"
             } catch {

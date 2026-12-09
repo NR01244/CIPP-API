@@ -30,6 +30,7 @@ function Test-CIPPAuditLogRules {
         )
         $script:PartnerUpnRegex = [regex]'user_([0-9a-f]{32})@([^@]+\.onmicrosoft\.com)'
         $script:KeyDescriptionRegex = [regex]'\[KeyIdentifier=(?<Id>[^,\]]*),KeyType=(?<Type>[^,\]]*),KeyUsage=(?<Usage>[^,\]]*)'
+        $script:AppOwnerRegex = [regex]'"AppOwnerOrganizationId"\s*:\s*"(?<Id>[0-9a-fA-F-]{36})"'
         $script:PartnerExchangeRegex = [regex]'([^\\]+\.onmicrosoft\.com)\\tenant:\s*([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}),\s*object:\s*([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})'
 
         # Helper function to map GUIDs and partner UPNs to user objects (Optimized with hashtable lookups)
@@ -124,7 +125,7 @@ function Test-CIPPAuditLogRules {
                         if ($HexId.Length -eq 32) {
                             # Convert hex string to GUID format
                             $Guid = "$($HexId.Substring(0,8))-$($HexId.Substring(8,4))-$($HexId.Substring(12,4))-$($HexId.Substring(16,4))-$($HexId.Substring(20,12))"
-                            Write-Information "Found partner UPN format: $PropValue with GUID: $Guid and tenant: $TenantDomain"
+                            if ($DebugPreference -ne 'SilentlyContinue') { Write-Debug "Found partner UPN format: $PropValue with GUID: $Guid and tenant: $TenantDomain" }
 
                             # O(1) hashtable lookup instead of O(n) loop
                             if ($PartnerUserLookup.ContainsKey($Guid)) {
@@ -145,7 +146,7 @@ function Test-CIPPAuditLogRules {
                         $CustomerTenantDomain = $Match.Groups[1].Value
                         $PartnerTenantGuid = $Match.Groups[2].Value
                         $ObjectGuid = $Match.Groups[3].Value
-                        Write-Information "Found partner exchange format: customer tenant $CustomerTenantDomain, partner tenant $PartnerTenantGuid, object $ObjectGuid"
+                        if ($DebugPreference -ne 'SilentlyContinue') { Write-Debug "Found partner exchange format: customer tenant $CustomerTenantDomain, partner tenant $PartnerTenantGuid, object $ObjectGuid" }
 
                         # O(1) hashtable lookup
                         if ($PartnerUserLookup.ContainsKey($ObjectGuid)) {
@@ -201,6 +202,12 @@ function Test-CIPPAuditLogRules {
         }
 
         $Configuration = @(Get-CIPPAuditLogRuleSet -TenantFilter $TenantFilter)
+
+        $VendorTenants = Get-CIPPVendorTenantMap
+        $MicrosoftTenantIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($VendorTenantId in $VendorTenants.Keys) {
+            if ($VendorTenants[$VendorTenantId].VendorType -eq 'Microsoft') { [void]$MicrosoftTenantIds.Add([string]$VendorTenantId) }
+        }
 
         # Only the referenced entries of a cached blob, as the same hashtable a full ConvertFrom-Json -AsHashtable gives.
         # Entries are flat objects, so a cut at a '}' inside a string is invalid JSON and takes the full parse instead.
@@ -277,7 +284,7 @@ function Test-CIPPAuditLogRules {
                 $Users = @(Get-CIPPTestData -TenantFilter $TenantFilter -Type 'Users' -Fields 'id', 'displayName', 'userPrincipalName', 'accountEnabled')
                 $Groups = @(Get-CIPPTestData -TenantFilter $TenantFilter -Type 'Groups' -Fields 'id', 'displayName', 'mailEnabled', 'securityEnabled')
                 $Devices = @(Get-CIPPTestData -TenantFilter $TenantFilter -Type 'Devices' -Fields 'id', 'displayName', 'deviceId')
-                $ServicePrincipals = @(Get-CIPPTestData -TenantFilter $TenantFilter -Type 'ServicePrincipals' -Fields 'id', 'appId', 'displayName', 'appDisplayName', 'accountEnabled', 'servicePrincipalType', 'tags')
+                $ServicePrincipals = @(Get-CIPPTestData -TenantFilter $TenantFilter -Type 'ServicePrincipals' -Fields 'id', 'appId', 'displayName', 'appDisplayName', 'accountEnabled', 'servicePrincipalType', 'appOwnerOrganizationId', 'tags')
                 Write-Information "Loaded from CippReportingDB: $($Users.Count) users, $($Groups.Count) groups, $($Devices.Count) devices, $($ServicePrincipals.Count) service principals"
             } catch {
                 Write-Information "CippReportingDB query failed for ${TenantFilter}: $($_.Exception.Message)"
@@ -308,7 +315,7 @@ function Test-CIPPAuditLogRules {
                     }
                     @{
                         id     = 'servicePrincipals'
-                        url    = '/servicePrincipals?$select=id,displayName&$top=999'
+                        url    = '/servicePrincipals?$select=id,displayName,appOwnerOrganizationId&$top=999'
                         method = 'GET'
                     }
                 )
@@ -323,7 +330,7 @@ function Test-CIPPAuditLogRules {
                 $Users = ($Response | Where-Object { $_.id -eq 'users' }).body.value ?? @()
                 $Groups = ($Response | Where-Object { $_.id -eq 'groups' }).body.value ?? @()
                 $Devices = ($Response | Where-Object { $_.id -eq 'devices' }).body.value ?? @()
-                $ServicePrincipals = @(($Response | Where-Object { $_.id -eq 'servicePrincipals' }).body.value) | Select-Object id, displayName
+                $ServicePrincipals = @(($Response | Where-Object { $_.id -eq 'servicePrincipals' }).body.value) | Select-Object id, displayName, appOwnerOrganizationId
                 $Response = $null
             }
 
@@ -420,6 +427,16 @@ function Test-CIPPAuditLogRules {
                                 }
                             }
                         }
+                        # The actor and the changed app, for CIPPMicrosoftAppToMicrosoftApp.
+                        foreach ($Entry in @($Row.auditData.Actor) + @($Row.auditData.Target)) {
+                            $Value = [string]$Entry.ID
+                            if ($Value.StartsWith('ServicePrincipal_')) { $Value = $Value.Substring(17) }
+                            if ($Value.Length -eq 36 -and $script:StandardGuidRegex.IsMatch($Value)) { [void]$IdSet.Add($Value) }
+                        }
+                        foreach ($Prop in @($Row.auditData.ModifiedProperties)) {
+                            $Value = [string]$Prop.NewValue
+                            if ($Prop.Name -eq 'ServicePrincipal.ObjectID' -and $Value.Length -eq 36 -and $script:StandardGuidRegex.IsMatch($Value)) { [void]$IdSet.Add($Value) }
+                        }
                     }
                     $ReferencedIds = [string[]]@($IdSet)
                     $UserLookup = Get-CIPPLookupSubset -Json $UsersLookup.Data -Ids $ReferencedIds
@@ -437,13 +454,14 @@ function Test-CIPPAuditLogRules {
                 foreach ($key in $RawSPLookup.Keys) {
                     $sp = $RawSPLookup[$key]
                     $ServicePrincipalLookup[$key] = [ordered]@{
-                        id                   = $sp.id
-                        appId                = $sp.appId
-                        displayName          = $sp.displayName
-                        appDisplayName       = $sp.appDisplayName
-                        accountEnabled       = $sp.accountEnabled
-                        servicePrincipalType = $sp.servicePrincipalType
-                        tags                 = $sp.tags
+                        id                     = $sp.id
+                        appId                  = $sp.appId
+                        displayName            = $sp.displayName
+                        appDisplayName         = $sp.appDisplayName
+                        accountEnabled         = $sp.accountEnabled
+                        servicePrincipalType   = $sp.servicePrincipalType
+                        appOwnerOrganizationId = $sp.appOwnerOrganizationId
+                        tags                   = $sp.tags
                     }
                 }
                 Write-Information "Loaded hashtables: $($UserLookup.Count) users, $($GroupLookup.Count) groups, $($DeviceLookup.Count) devices, $($ServicePrincipalLookup.Count) service principals"
@@ -459,7 +477,7 @@ function Test-CIPPAuditLogRules {
                 $Users = @(($UsersLookup.Data | ConvertFrom-Json -ErrorAction SilentlyContinue)) | Select-Object id, displayName, userPrincipalName, accountEnabled
                 $Groups = @(($GroupsLookup.Data | ConvertFrom-Json -ErrorAction SilentlyContinue)) | Select-Object id, displayName, mailEnabled, securityEnabled
                 $Devices = @(($DevicesLookup.Data | ConvertFrom-Json -ErrorAction SilentlyContinue)) | Select-Object id, displayName, deviceId
-                $ServicePrincipals = @(($ServicePrincipalsLookup.Data | ConvertFrom-Json -ErrorAction SilentlyContinue)) | Select-Object id, appId, displayName, appDisplayName, accountEnabled, servicePrincipalType, tags
+                $ServicePrincipals = @(($ServicePrincipalsLookup.Data | ConvertFrom-Json -ErrorAction SilentlyContinue)) | Select-Object id, appId, displayName, appDisplayName, accountEnabled, servicePrincipalType, appOwnerOrganizationId, tags
 
                 # Build hashtables
                 $UserLookup = @{}
@@ -635,6 +653,10 @@ function Test-CIPPAuditLogRules {
                             if ($Prop.Value -in $ExtendedPropertiesIgnoreList) { continue }
                             if ([string]::IsNullOrEmpty($Prop.Name)) { continue }
                             $Flattened[$Prop.Name] = $Prop.Value
+                            if ($Prop.Name -eq 'additionalDetails') {
+                                $OwnerMatch = $script:AppOwnerRegex.Match([string]$Prop.Value)
+                                if ($OwnerMatch.Success -and $MicrosoftTenantIds.Contains($OwnerMatch.Groups['Id'].Value)) { $Flattened['CIPPMicrosoftApp'] = 'true' }
+                            }
                         }
                     }
                     if ($Source.DeviceProperties) {
@@ -683,6 +705,28 @@ function Test-CIPPAuditLogRules {
                     if ($Data.Actor) {
                         # One string so a rule can test who acted (e.g. MS-PIM); -notlike against the Actor array itself is always true.
                         $Flattened['CIPPActor'] = @(foreach ($ActorEntry in $Data.Actor) { [string]$ActorEntry.ID }) -join ', '
+
+                        # Grants and owner changes name the changed app here, with the resource or new owner in Target.
+                        $SubjectSp = $null
+                        $SubjectId = [string]$Flattened['ServicePrincipal.ObjectID']
+                        if ($SubjectId) {
+                            if ($ServicePrincipalLookup.ContainsKey($SubjectId)) { $SubjectSp = $ServicePrincipalLookup[$SubjectId] }
+                        } else {
+                            foreach ($TargetEntry in @($Data.Target)) {
+                                $TargetId = [string]$TargetEntry.ID
+                                if ($TargetId.StartsWith('ServicePrincipal_')) { $TargetId = $TargetId.Substring(17) }
+                                if ($TargetId.Length -eq 36 -and $ServicePrincipalLookup.ContainsKey($TargetId)) { $SubjectSp = $ServicePrincipalLookup[$TargetId]; break }
+                            }
+                        }
+                        if ($SubjectSp -and $MicrosoftTenantIds.Contains([string]$SubjectSp.appOwnerOrganizationId)) {
+                            foreach ($ActorEntry in $Data.Actor) {
+                                $ActorId = [string]$ActorEntry.ID
+                                if ($ActorId.StartsWith('ServicePrincipal_')) { $ActorId = $ActorId.Substring(17) }
+                                if ($ActorId.Length -ne 36 -or -not $ServicePrincipalLookup.ContainsKey($ActorId)) { continue }
+                                if ($MicrosoftTenantIds.Contains([string]$ServicePrincipalLookup[$ActorId].appOwnerOrganizationId)) { $Flattened['CIPPMicrosoftAppToMicrosoftApp'] = 'true' }
+                                break
+                            }
+                        }
                     }
                     if ($Flattened.Count -gt 0) {
                         $Data | Add-Member -NotePropertyMembers $Flattened -Force -ErrorAction SilentlyContinue
@@ -837,7 +881,7 @@ function Test-CIPPAuditLogRules {
                                         $validClause = $false
                                         break
                                     }
-                                    "'{0}'" -f ($keyStr -replace "'", "''")
+                                    "'{0}'" -f (ConvertTo-CIPPScriptBlockValue -Value $keyStr)
                                 }
                                 if (-not $validClause) { break }
                                 $conditionStrings.Add("`$_.CIPPUserKey -notin @($($sanitizedKeys -join ', '))")

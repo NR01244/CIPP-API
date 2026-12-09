@@ -2,6 +2,9 @@
 # [pscustomobject]: a future ScheduledTime kept as a Unix-time string, and the real parameter keys.
 
 BeforeAll {
+    . (Join-Path $PSScriptRoot '../../Modules/CIPPCore/Public/ConvertTo-CIPPODataFilterValue.ps1')
+    # Outside a request, as background callers run.
+    function Get-CippRequestAllowedPermissions { }
     $RepoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $PSCommandPath))
     $FunctionPath = Join-Path $RepoRoot 'Modules/CIPPCore/Public/Add-CIPPScheduledTask.ps1'
     . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/Get-CIPPScheduledTaskNextRun.ps1')
@@ -56,6 +59,22 @@ Describe 'Add-CIPPScheduledTask hashtable input' {
         $Stored.message | Should -Be 'hi'
     }
 
+    It 'keeps a one-item list parameter a list, as the alert form posts a single multi-select pick' {
+        $Body = '{"InputValue":[{"label":"Microsoft Graph","value":"00000003-0000-0000-c000-000000000000"}]}' | ConvertFrom-Json
+        Add-CIPPScheduledTask -Task ([pscustomobject]@{
+                Name          = 'Single pick'
+                Command       = @{ value = 'Write-LogMessage' }
+                TenantFilter  = 'contoso.onmicrosoft.com'
+                Parameters    = $Body
+                ScheduledTime = $script:Future
+            })
+
+        $Stored = $script:CapturedEntity.Parameters | ConvertFrom-Json -AsHashtable
+        , $Stored.InputValue | Should -BeOfType [System.Object[]]
+        $Stored.InputValue.Count | Should -Be 1
+        $Stored.InputValue[0].value | Should -Be '00000003-0000-0000-c000-000000000000'
+    }
+
     It 'stores ScheduledTime as a string when re-queuing with RunNow' {
         Mock -CommandName Get-CIPPAzDataTableEntity -MockWith {
             [pscustomobject]@{ PartitionKey = 'ScheduledTask'; RowKey = 'abc'; Name = 'Existing'; ScheduledTime = $script:Future; TaskState = 'Completed' }
@@ -66,6 +85,14 @@ Describe 'Add-CIPPScheduledTask hashtable input' {
 
         $script:CapturedEntity.ScheduledTime | Should -BeOfType [string]
         [int64]$script:CapturedEntity.ScheduledTime | Should -BeLessThan ([int64]$script:Future)
+    }
+
+    It 'looks up a re-queued task by its exact RowKey, even one containing quotes' {
+        Mock -CommandName Add-CippQueueMessage -MockWith { $true }
+
+        $null = Add-CIPPScheduledTask -RunNow -RowKey "n' or RowKey eq 'victim"
+
+        Should -Invoke Get-CIPPAzDataTableEntity -Times 1 -Exactly -ParameterFilter { $Filter -eq "PartitionKey eq 'ScheduledTask' and RowKey eq 'n'' or RowKey eq ''victim'" }
     }
 
     It 'keeps a recurring task on its slots when re-queuing with RunNow' {
@@ -79,5 +106,20 @@ Describe 'Add-CIPPScheduledTask hashtable input' {
         $Stored = [int64]$script:CapturedEntity.ScheduledTime
         $Stored | Should -BeLessOrEqual ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
         (([int64]$script:Future - $Stored) % 3600) | Should -Be 0
+    }
+
+    It 'doubles single quotes in the name when checking for a duplicate' {
+        Mock -CommandName Get-CIPPAzDataTableEntity -MockWith { $null }
+
+        $null = Add-CIPPScheduledTask -DisallowDuplicateName $true -Task ([pscustomobject]@{
+                Name          = "Add Group Member: sseck@contoso.com -> Bob's Team"
+                Command       = @{ value = 'Write-LogMessage' }
+                TenantFilter  = 'contoso.onmicrosoft.com'
+                Parameters    = [pscustomobject]@{ message = 'hi' }
+                ScheduledTime = $script:Future
+            })
+
+        Should -Invoke Get-CIPPAzDataTableEntity -ParameterFilter { $Filter -like "*Name eq 'Add Group Member: sseck@contoso.com -> Bob''s Team' and*" }
+        $script:CapturedEntity.Name | Should -Be "Add Group Member: sseck@contoso.com -> Bob's Team"
     }
 }

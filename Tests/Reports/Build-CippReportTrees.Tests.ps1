@@ -34,6 +34,38 @@ Describe 'Report tree builders' {
         Test-Report $r 'Data Sharing Review'
     }
 
+    It 'Storage: sums version history, flags libraries with no time limit and renders' {
+        $G = 1GB
+        $r = Build-CippStorageReportTree -Data @{
+            TenantName = 'Contoso'
+            sites      = @(
+                [pscustomobject]@{ displayName = 'Finance'; webUrl = 'https://c.sharepoint.com/sites/fin'; storageUsedInBytes = 100 * $G; rootWebTemplate = 'Team site'; lastActivityDate = '2020-01-01' }
+                [pscustomobject]@{ displayName = 'Projects'; webUrl = 'https://c.sharepoint.com/sites/proj'; storageUsedInBytes = 30 * $G; rootWebTemplate = 'Group'; lastActivityDate = '2020-01-01' }
+            )
+            oneDrive   = @([pscustomobject]@{ ownerPrincipalName = 'a@c.com'; storageUsedInBytes = 10 * $G; lastActivityDate = $null })
+            scan       = @(
+                [pscustomobject]@{ rowType = 'Site'; siteUrl = 'https://c.sharepoint.com/sites/fin'; recycleTotalBytes = 2 * $G; recycleItemCount = 5 }
+                [pscustomobject]@{ rowType = 'Library'; siteUrl = 'https://c.sharepoint.com/sites/fin'; libraryDisplayName = 'Docs'; storageUsedInBytes = 80 * $G; versionEstimateBytes = 60 * $G; fileCount = 10; versionPolicy = '500 versions, never expire'; versionTrimMode = 0 }
+                [pscustomobject]@{ rowType = 'Library'; siteUrl = 'https://c.sharepoint.com/sites/fin'; libraryDisplayName = 'Auto'; storageUsedInBytes = 20 * $G; versionEstimateBytes = 0; fileCount = 10; versionPolicy = 'Automatic'; versionTrimMode = 2 }
+            )
+        }
+        $r.Variables.covermeta | Should -Be ("100.00 GB SharePoint {0} 30.00 GB Teams {0} 10.00 GB OneDrive" -f [char]0x00B7)
+        $Stats = $r.Blocks.Where({ $_.type -eq 'scorecard' })[0].stats
+        @($Stats.label) | Should -Be @('SharePoint', 'Teams', 'OneDrive', 'Version History (est.)', 'Recycle Bins')
+        @($Stats.Where({ $_.colour })).Count | Should -Be 0
+        $r.Variables.covermetanote | Should -Be 'Version history: ~60.00 GB (60% of library storage)'
+        @($r.Blocks.Where({ $_.type -eq 'alertbox' -and $_.title -like '1 library with no time limit*' })).Count | Should -Be 1
+        Test-Report $r 'Storage Review'
+    }
+
+    It 'Storage: renders without a cleanup scan or any usage data' {
+        $r = Build-CippStorageReportTree -Data @{ TenantName = 'Contoso' }
+        $r.Variables.covermetanote | Should -Be '0 OneDrive accounts'
+        @($r.Blocks.Where({ $_.type -eq 'page' -and $_.title -eq 'Version History' })).Count | Should -Be 0
+        @($r.Blocks.Where({ $_.title -like '*recycle*' })).Count | Should -Be 0
+        Test-Report $r 'Storage Review'
+    }
+
     It 'Permissions: a lone detached library is Low exposure and renders' {
         $r = Build-CippPermissionsReportTree -Data @{
             TenantName  = 'Contoso'
@@ -161,6 +193,126 @@ Describe 'Report tree builders' {
         (& $Rows $Full).text -match 'Completed' | Should -BeNullOrEmpty -Because 'the full report keeps the detailed table instead'
         ($Full.Blocks | Where-Object { $_.type -eq 'blank' -and $_.title -eq 'Remediation Taken' }) | Should -Not -BeNullOrEmpty
     }
+
+    It 'BEC: lists a disabled rule but does not ask for it to be disabled' {
+        $Rows = { param($r) @(($r.Blocks | Where-Object { $_.type -eq 'richtable' -and $_.columns[0].header -eq 'Priority' }).rows) }
+        $Rule = @{ Name = 'Old forwarder'; Enabled = $false; Suspicious = $true; ForwardTo = 'attacker@evil.example' }
+        $Disabled = Build-CippBecReportTree -TenantName 'Contoso' -UserData @{ userPrincipalName = 'alice@contoso.com' } -BecData @{ ExtractedAt = '2026-09-01T00:00:00Z'; NewRules = @($Rule) }
+        (& $Rows $Disabled | Where-Object { $_.text -like 'Disable the * inbox rule*' }) | Should -BeNullOrEmpty
+        ($Disabled.Blocks | Where-Object { $_.type -eq 'alertbox' -and $_.title -like '*Mailbox Rule(s) Found' }) | Should -Not -BeNullOrEmpty -Because 'the rule is still listed for review'
+        $Rule.Enabled = $true
+        $Enabled = Build-CippBecReportTree -TenantName 'Contoso' -UserData @{ userPrincipalName = 'alice@contoso.com' } -BecData @{ ExtractedAt = '2026-09-01T00:00:00Z'; NewRules = @($Rule) }
+        (& $Rows $Enabled | Where-Object { $_.text -like 'Disable the 1 suspicious inbox rule*' }).text | Should -Match 'Old forwarder'
+    }
+
+    It 'NHI: renders the stored level, the actions from what was found and the containment run, and names the app on the cover' {
+        $Sample = Get-Content (Join-Path $RepoRoot 'Config/ReportSamples/nhi.json') -Raw | ConvertFrom-Json
+        $r = Build-CippNhiReportTree -TenantName 'Contoso' -NhiData $Sample.nhiData -Containment $Sample.containment
+        ($r.Blocks | Where-Object { $_.type -eq 'alertbox' -and $_.title -like 'Case Level:*' }).title | Should -Be 'Case Level: Critical'
+        $r.Variables.covertenant | Should -Be 'Sample Invoice Sync'
+        $r.Variables.footerlabel | Should -Be 'Contoso - App Compromise Report for Sample Invoice Sync'
+        $Actions = @(($r.Blocks | Where-Object { $_.type -eq 'richtable' -and $_.columns[0].header -eq 'Priority' }).rows)
+        $Actions[0].text | Should -BeLike 'Disable Sample Invoice Sync in this tenant*'
+        ($Actions | Where-Object { $_.text -like 'Remove the 1 flagged credential(s) (sync-2026)*' }).tag | Should -Be 'Critical'
+        ($Actions | Where-Object { $_.text -like 'Revoke the 1 high-impact*' }).text | Should -Match 'RoleManagement.ReadWrite.Directory to Sample Helper Tool'
+        ($Actions | Where-Object { $_.text -like 'Block the 1 attacker address(es) (203.0.113.45)*' }) | Should -Not -BeNullOrEmpty
+        $Timeline = @(($r.Blocks | Where-Object { $_.type -eq 'richtable' -and $_.columns[1].header -eq 'Event' }).rows)
+        $Timeline[0].event | Should -Be 'Update application - Certificates and secrets management' -Because 'events run oldest first'
+        $Remediation = @(($r.Blocks | Where-Object { $_.type -eq 'richtable' -and $_.columns[-1].header -eq 'State' }).rows)
+        $Remediation[0].action | Should -Be 'Disable Service Principal'
+        $Skipped = $r.Blocks | Where-Object { $_.type -eq 'alertbox' -and $_.title -like '*could not run' }
+        $Skipped.content | Should -Be 'DelegatedUse: not applicable to an app only this tenant can use'
+        Test-Report $r 'Security Incident Report'
+    }
+
+    It 'NHI: never names the other tenants the app is in' {
+        $Sample = Get-Content (Join-Path $RepoRoot 'Config/ReportSamples/nhi.json') -Raw | ConvertFrom-Json
+        $Sample.nhiData | Add-Member -NotePropertyName 'OtherTenants' -NotePropertyValue @([pscustomobject]@{ Tenant = 'secret-customer.onmicrosoft.com' })
+        $Sample.nhiData.Completeness | Add-Member -NotePropertyName 'OtherTenants' -NotePropertyValue ([pscustomobject]@{ Complete = $false; Error = 'secret-customer.onmicrosoft.com unreachable' })
+        $r = Build-CippNhiReportTree -TenantName 'Contoso' -NhiData $Sample.nhiData
+        ($r.Blocks | ConvertTo-Json -Depth 10) | Should -Not -Match 'secret-customer'
+    }
+
+    It 'NHI: marks actions containment completed, unless a release undid them or they failed' {
+        $Sample = Get-Content (Join-Path $RepoRoot 'Config/ReportSamples/nhi.json') -Raw | ConvertFrom-Json
+        $Rows = { param($r) @(($r.Blocks | Where-Object { $_.type -eq 'richtable' -and $_.columns[0].header -eq 'Priority' }).rows) }
+        $Containment = @(
+            @{ At = '2026-08-05T09:30:00Z'; Results = @(@{ Action = 'DisableServicePrincipal'; state = 'success' }, @{ Action = 'RemoveCredentials'; state = 'success' }, @{ Action = 'RevokeElevation'; state = 'error' }) }
+            @{ At = '2026-08-05T10:00:00Z'; Kind = 'Release'; Results = @(@{ Action = 'DisableServicePrincipal'; state = 'success' }, @{ Action = 'RemoveCredentials'; state = 'info' }) }
+        )
+        $r = Build-CippNhiReportTree -TenantName 'Contoso' -NhiData $Sample.nhiData -Containment $Containment
+        $Actions = & $Rows $r
+        ($Actions | Where-Object { $_.text -like 'Disable Sample Invoice Sync*' }).text | Should -Not -Match 'Completed' -Because 'the release re-enabled the app'
+        ($Actions | Where-Object { $_.text -like 'Remove the 1 flagged credential(s)*' }).text | Should -Match "`nCompleted " -Because 'a release does not restore removed credentials'
+        ($Actions | Where-Object { $_.text -like 'Revoke the 1 high-impact*' }).text | Should -Not -Match 'Completed' -Because 'it failed'
+        $Remediation = @(($r.Blocks | Where-Object { $_.type -eq 'richtable' -and $_.columns[-1].header -eq 'State' }).rows)
+        $Remediation[0].action | Should -Be 'Release: Disable Service Principal' -Because 'newest first, and a release is named as one'
+    }
+
+    It 'NHI: counts a federated credential that signed in once, and attacker activity in its own row' {
+        $Sample = Get-Content (Join-Path $RepoRoot 'Config/ReportSamples/nhi.json') -Raw | ConvertFrom-Json
+        $Data = $Sample.nhiData
+        $Data.Exposure.CredentialDetails = @([pscustomobject]@{ Location = 'App registration'; Type = 'Federated'; Purpose = 'Sign-in'; DisplayName = 'gh'; KeyId = 'f1'; Issuer = 'https://evil.example'; Flags = @('UntrustedIssuer') })
+        $Data.FlaggedKeyIds = @('f1')
+        $Data.SignInsByCredential = @([pscustomobject]@{ KeyId = 'f1'; Count = 3; Success = 3; Failed = 0 })
+        $Data.Score.Breakdown = @([pscustomobject]@{ Signal = 'AttackerWorkload'; Weight = 4; Count = 2176; Applied = $true })
+        $r = Build-CippNhiReportTree -TenantName 'Contoso' -NhiData $Data
+        $Glance = @(($r.Blocks | Where-Object { $_.type -eq 'richtable' -and $_.columns[0].header -eq 'Check' }).rows)
+        ($Glance | Where-Object area -EQ 'Flagged credentials').result | Should -Be '1 flagged - 1 high-risk'
+        ($Glance | Where-Object area -EQ 'Mailboxes and files beyond its usual reach').result | Should -Be 'Clear'
+        ($Glance | Where-Object area -EQ 'Mail and file activity from attacker addresses').result | Should -Be '2176 flagged - 2176 high-risk'
+    }
+
+    It 'NHI: the C-suite summary stops after the executive lead and still marks completed actions' {
+        $Sample = Get-Content (Join-Path $RepoRoot 'Config/ReportSamples/nhi.json') -Raw | ConvertFrom-Json
+        $r = Build-CippNhiReportTree -TenantName 'Contoso' -NhiData $Sample.nhiData -Containment $Sample.containment -Variant summary
+        @($r.Blocks | Where-Object { $_.type -eq 'page' }).title | Should -Be @('Executive Summary')
+        ($r.Blocks | Where-Object { $_.type -eq 'blank' -and $_.title -in 'Remediation Taken', 'Data Source Information' }) | Should -BeNullOrEmpty
+        $Actions = @(($r.Blocks | Where-Object { $_.type -eq 'richtable' -and $_.columns[0].header -eq 'Priority' }).rows)
+        ($Actions | Where-Object { $_.text -like 'Disable Sample Invoice Sync*' }).text | Should -Match "`nCompleted "
+        $r.Variables.coveraccent | Should -Be 'Summary'
+        Test-Report $r 'Security Incident Report'
+    }
+
+    It 'NHI: a quiet case with almost no data is Low, asks only for monitoring and renders' {
+        $r = Build-CippNhiReportTree -TenantName 'Contoso' -NhiData @{ DisplayName = 'Quiet App'; AppId = 'a1'; ExtractedAt = '2026-09-01T00:00:00Z'; Score = @{ Level = 'Low'; Value = 0 } }
+        ($r.Blocks | Where-Object { $_.type -eq 'alertbox' -and $_.title -like 'Case Level:*' }).title | Should -Be 'Case Level: Low'
+        $Actions = @(($r.Blocks | Where-Object { $_.type -eq 'richtable' -and $_.columns[0].header -eq 'Priority' }).rows)
+        @($Actions.tag) | Should -Be @('Monitor')
+        ($r.Blocks | Where-Object { $_.type -eq 'clearbox' -and $_.title -eq '[Pass] No indicators of compromise' }) | Should -Not -BeNullOrEmpty
+        Test-Report $r 'Security Incident Report'
+    }
+
+    It 'NHI: states every scored signal in What We Found and never shows the pass box for a case that scored' {
+        $In = '2026-11-25T10:00:00Z'
+        $Data = [pscustomobject]@{
+            DisplayName      = 'Sync App'; AppId = 'a1'; ExtractedAt = '2026-11-27T00:00:00Z'; StartDate = '2026-11-20T00:00:00Z'
+            Score            = [pscustomobject]@{ Level = 'Critical'; Breakdown = @(
+                    [pscustomobject]@{ Signal = 'AccessGranted'; Description = 'A permission, consent or directory role was given to the app in the window'; Weight = 2; Count = 1; Applied = $true }
+                    [pscustomobject]@{ Signal = 'CriticalDirectoryActions'; Description = 'The app changed domain federation, roles, Conditional Access, tenant policy or app ownership'; Weight = 5; Count = 1; Applied = $true }
+                    [pscustomobject]@{ Signal = 'FlaggedDirectoryActions'; Description = 'The app created, changed or reset users, groups, consents or security info'; Weight = 2; Count = 1; Applied = $true }
+                    [pscustomobject]@{ Signal = 'NewApp'; Description = 'The app was added to the tenant in the window'; Weight = 1; Count = 1; Applied = $true }
+                )
+            }
+            Changes          = @([pscustomobject]@{ ActivityDateTime = $In; Activity = 'Add delegated permission grant'; Kind = 'Grant'; InitiatedBy = 'admin@contoso.com'; InWindow = $true; Flagged = $true })
+            DirectoryActions = @(
+                [pscustomobject]@{ ActivityDateTime = $In; Activity = 'Update policy'; Kind = 'Directory'; Severity = 'Critical'; InWindow = $true; Targets = @([pscustomobject]@{ DisplayName = 'CrossTenantAccessPolicy' }) }
+                [pscustomobject]@{ ActivityDateTime = $In; Activity = 'Update user'; Kind = 'Directory'; Severity = 'Flagged'; InWindow = $true; Targets = @([pscustomobject]@{ UserPrincipalName = 'bob@contoso.com' }) }
+            )
+        }
+        $r = Build-CippNhiReportTree -TenantName 'Contoso' -NhiData $Data
+        ($r.Blocks | Where-Object { $_.type -eq 'clearbox' -and $_.title -eq '[Pass] No indicators of compromise' }) | Should -BeNullOrEmpty
+        $Heading = [array]::FindIndex(@($r.Blocks), [Predicate[object]] { param($b) $b.type -eq 'blank' -and $b.title -eq 'What We Found' })
+        $Found = @(($r.Blocks[($Heading + 1)..($r.Blocks.Count - 1)] | Where-Object { $_.type -eq 'richbullets' } | Select-Object -First 1).items.text)
+        $Found | Should -Contain 'The app made 1 critical directory change(s) in the window (Update policy: CrossTenantAccessPolicy): domain federation, roles, Conditional Access, tenant policy or app ownership.'
+        $Found | Should -Contain 'The app created, changed or reset users, groups, consents or security info 1 time(s) in the window (Update user: bob@contoso.com).'
+        $Found | Should -Contain '1 permission(s), consent(s) or role(s) were given to the app in the window, by admin@contoso.com.'
+        $Found | Should -Contain 'The app was added to the tenant in the window.' -Because 'a signal without its own sentence uses the score description'
+        $Glance = @(($r.Blocks | Where-Object { $_.type -eq 'richtable' -and $_.columns[0].header -eq 'Check' }).rows)
+        ($Glance | Where-Object area -EQ 'Permissions granted to the app (in window)').result | Should -Be '1 flagged'
+        ($Glance | Where-Object area -EQ 'Changes to the app (in window)').result | Should -Be 'Clear' -Because 'a grant is counted once, as a permission'
+        Test-Report $r 'Security Incident Report'
+    }
 }
 
 Describe 'License report tree' {
@@ -274,7 +426,7 @@ Describe 'License report tree' {
         $Data.Summary.TotalPotentialAnnual = 13580460
         $r = Build-CippLicenseReportTree -Data $Data
         $Bytes = ConvertTo-CippReportPdf -Blocks $r.Blocks -Variables $r.Variables -TenantName 'Contoso' -ReportName 'T'
-        $Doc = [OfficeIMO.Pdf.PdfReadDocument]::Open($Bytes)
+        $Doc = [OfficeIMO.Pdf.PdfDocument]::Load([IO.MemoryStream]::new($Bytes))
         $Text = ($Doc.Pages | ForEach-Object { $_.ExtractText() }) -join "`n"
         # The stat row reads as one line of whole figures (the cover meta line quotes them too, so match the row).
         $Text | Should -Match 'CHF[ \xA0]3,285,563 CHF[ \xA0]838 CHF[ \xA0]13,580,460 27'

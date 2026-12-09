@@ -24,13 +24,16 @@ BeforeAll {
 
     function Get-CippTable { param($TableName) }
     function Get-CIPPAzDataTableEntity { param($Context, $Filter) }
-    function Add-CIPPAzDataTableEntity { param($Context, $Entity, [switch]$Force) }
+    function Add-CIPPAzDataTableEntity { param($Context, $Entity, [switch]$Force, $OperationType) }
     function Remove-CIPPAzDataTableEntity { param($Context, $Entity, [switch]$Force) }
     function Get-Tenants { param($TenantFilter, [switch]$TriggerRefresh) }
     function Get-TenantGroups { param([switch]$SkipCache) }
     function Write-LogMessage { param($headers, $API, $tenant, $TenantId, $message, $Sev) }
+    function Assert-CippTenantAccess { param($Request, $TenantFilter) }
+    . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/ConvertTo-CIPPODataFilterValue.ps1')
 
     . $FunctionPath
+    . (Join-Path $RepoRoot 'Modules/CIPPCore/Public/ConvertTo-CIPPODataFilterValue.ps1')
 
     $script:CustomerId = 'f0e1d2c3-0000-0000-0000-000000000001'
     $script:StaticGroupId = '11111111-1111-1111-1111-111111111111'
@@ -38,13 +41,13 @@ BeforeAll {
     $script:DynamicGroupId = '33333333-3333-3333-3333-333333333333'
 
     function New-EditRequest {
-        param($TenantGroups)
+        param($TenantGroups, $TenantAlias)
         [pscustomobject]@{
             Params  = @{ CIPPEndpoint = 'EditTenant' }
             Headers = @{ }
             Body    = [pscustomobject]@{
                 customerId   = $script:CustomerId
-                tenantAlias  = $null
+                tenantAlias  = $TenantAlias
                 tenantGroups = $TenantGroups
             }
             Query   = [pscustomobject]@{ }
@@ -67,8 +70,9 @@ Describe 'Invoke-EditTenant tenant groups' {
         Mock -CommandName Add-CIPPAzDataTableEntity -MockWith { }
         Mock -CommandName Remove-CIPPAzDataTableEntity -MockWith { }
         Mock -CommandName Get-TenantGroups -MockWith { }
+        Mock -CommandName Assert-CippTenantAccess -MockWith { }
         Mock -CommandName Get-Tenants -MockWith {
-            [pscustomobject]@{ customerId = $script:CustomerId; defaultDomainName = 'contoso.onmicrosoft.com'; displayName = 'Contoso' }
+            [pscustomobject]@{ PartitionKey = 'Tenants'; RowKey = $script:CustomerId; customerId = $script:CustomerId; defaultDomainName = 'contoso.onmicrosoft.com'; displayName = 'Contoso' }
         }
         Mock -CommandName Get-CIPPAzDataTableEntity -MockWith {
             switch ($Context) {
@@ -187,6 +191,61 @@ Describe 'Invoke-EditTenant tenant groups' {
         $Response.StatusCode | Should -Be ([System.Net.HttpStatusCode]::OK)
         Should -Invoke Remove-CIPPAzDataTableEntity -Times 1 -Exactly -ParameterFilter {
             $Entity.GroupId -eq $script:LegacyGroupId
+        }
+    }
+
+    It 'checks the tenant and each group whose membership changes, and only those' {
+        $script:MemberEntities = @(
+            [pscustomobject]@{ PartitionKey = 'Member'; RowKey = '{0}-{1}' -f $script:LegacyGroupId, $script:CustomerId; GroupId = $script:LegacyGroupId; customerId = $script:CustomerId }
+        )
+        $Request = New-EditRequest -TenantGroups @(
+            [pscustomobject]@{ groupId = $script:StaticGroupId; groupName = 'Whatever - Do this' }
+            [pscustomobject]@{ groupId = $script:LegacyGroupId; groupName = 'Whatever - Exclude that' }
+        )
+
+        $null = Invoke-EditTenant -Request $Request -TriggerMetadata $null
+
+        Should -Invoke Assert-CippTenantAccess -Times 1 -Exactly -ParameterFilter {
+            @($TenantFilter).Count -eq 2 -and $TenantFilter[0] -eq 'contoso.onmicrosoft.com' -and
+            $TenantFilter[1].type -eq 'Group' -and $TenantFilter[1].value -eq $script:StaticGroupId
+        }
+    }
+
+    It 'does not check groups when membership is unchanged' {
+        $script:MemberEntities = @(
+            [pscustomobject]@{ PartitionKey = 'Member'; RowKey = '{0}-{1}' -f $script:LegacyGroupId, $script:CustomerId; GroupId = $script:LegacyGroupId; customerId = $script:CustomerId }
+        )
+        $Request = New-EditRequest -TenantGroups @([pscustomobject]@{ groupId = $script:LegacyGroupId; groupName = 'Whatever - Exclude that' })
+
+        $Response = Invoke-EditTenant -Request $Request -TriggerMetadata $null
+
+        $Response.StatusCode | Should -Be ([System.Net.HttpStatusCode]::OK)
+        Should -Invoke Assert-CippTenantAccess -Times 0 -Exactly
+    }
+
+    It 'refuses with 403 and changes nothing when the caller cannot access a changed group' {
+        Mock -CommandName Assert-CippTenantAccess -MockWith { throw [System.UnauthorizedAccessException]::new("Your roles don't include the tenant group 'Whatever - Do this'.") }
+        $Request = New-EditRequest -TenantGroups @(
+            [pscustomobject]@{ groupId = $script:StaticGroupId; groupName = 'Whatever - Do this' }
+        )
+
+        $Response = Invoke-EditTenant -Request $Request -TriggerMetadata $null
+
+        $Response.StatusCode | Should -Be ([System.Net.HttpStatusCode]::Forbidden)
+        $Response.Body.Results | Should -BeLike "*tenant group 'Whatever - Do this'*"
+        Should -Invoke Add-CIPPAzDataTableEntity -Times 0 -Exactly
+        Should -Invoke Remove-CIPPAzDataTableEntity -Times 0 -Exactly
+    }
+
+    # A whole-row write would put back fields a background refresh changed since the read.
+    It 'merges only the display name into the tenant row when setting an alias' {
+        $Response = Invoke-EditTenant -Request (New-EditRequest -TenantAlias 'Contoso Ltd') -TriggerMetadata $null
+
+        $Response.StatusCode | Should -Be ([System.Net.HttpStatusCode]::OK)
+        Should -Invoke Add-CIPPAzDataTableEntity -Times 1 -Exactly -ParameterFilter {
+            $Context -eq 'Tenants' -and $OperationType -eq 'UpsertMerge' -and -not $Force -and
+            $Entity.PartitionKey -eq 'Tenants' -and $Entity.RowKey -eq $script:CustomerId -and $Entity.displayName -eq 'Contoso Ltd' -and
+            @($Entity.Keys).Count -eq 3
         }
     }
 }

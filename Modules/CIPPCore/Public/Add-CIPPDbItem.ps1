@@ -46,7 +46,7 @@ function Add-CIPPDbItem {
         $BatchSize = 100
         $Batch = [System.Collections.Generic.List[hashtable]]::new($BatchSize)
         # Track batch duplicates separately from the full authoritative run used for cleanup.
-        $SeenInBatch = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $SeenInBatch = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
 
         # Every row written this run is stamped with this id, and the cleanup below deletes only
         # rows that do NOT carry it. Identity, not age: a run of any length can never delete its
@@ -134,7 +134,7 @@ function Add-CIPPDbItem {
         # Empty collections only clear existing data when the caller explicitly confirms
         # the response was authoritative by passing -ClearOnEmpty.
         if (-not $Count.IsPresent -and -not $Append.IsPresent -and ($TotalProcessed -gt 0 -or $ClearOnEmpty.IsPresent)) {
-            $Filter = "PartitionKey eq '{0}' and RowKey ge '{1}-' and RowKey lt '{1}0'" -f $TenantFilter, $Type
+            $Filter = "PartitionKey eq '{0}' and RowKey ge '{1}-' and RowKey lt '{1}0'" -f (ConvertTo-CIPPODataFilterValue -Value $TenantFilter), (ConvertTo-CIPPODataFilterValue -Value $Type)
 
             # The Timestamp predicate is NARROWING ONLY: it lets the service return candidate
             # orphans instead of every row of this type for the tenant, which at the end of a
@@ -178,7 +178,7 @@ function Add-CIPPDbItem {
             # already recorded is kept rather than wiped.
             $ExistingCount = $null
             if ($Append.IsPresent -or $ShapeFields.PSBase.Count -eq 0) {
-                $Filter = "PartitionKey eq '{0}' and RowKey eq '{1}-Count'" -f $TenantFilter, $Type
+                $Filter = "PartitionKey eq '{0}' and RowKey eq '{1}-Count'" -f (ConvertTo-CIPPODataFilterValue -Value $TenantFilter), (ConvertTo-CIPPODataFilterValue -Value $Type)
                 $ExistingCount = Get-CIPPAzDataTableEntity @Table -Filter $Filter
             }
             if ($Append.IsPresent -and $ExistingCount.DataCount) { $NewCount += [int]$ExistingCount.DataCount }
@@ -193,13 +193,11 @@ function Add-CIPPDbItem {
                 fields    = @(foreach ($Name in $ShapeFields.PSBase.Keys) { @{ name = $Name; type = $ShapeFields[$Name] } })
                 sampledAt = (Get-Date).ToUniversalTime().ToString('o')
             } -Depth 5 -Compress
-            $null = Add-CIPPAzDataTableEntity @Table -Entity @{
-                PartitionKey = $TenantFilter
-                RowKey       = "$Type-Count"
-                DataCount    = [int]$NewCount
-                Type         = $Type
-                Shape        = [string]$ShapeJson
-            } -Force
+            # The CippCounts copy lets count reads skip the data rows; '<Type>|<tenant>' keeps a type's counts together
+            $null = Add-CIPPAzDataTableEntity @Table -Entity @(
+                @{ PartitionKey = $TenantFilter; RowKey = "$Type-Count"; DataCount = [int]$NewCount; Type = $Type; Shape = [string]$ShapeJson }
+                @{ PartitionKey = 'CippCounts'; RowKey = "$Type|$TenantFilter"; Tenant = $TenantFilter; DataCount = [int]$NewCount; Type = $Type; Shape = [string]$ShapeJson }
+            ) -Force
         }
 
         Write-LogMessage -API 'CIPPDbItem' -tenant $TenantFilter -message "Added $TotalProcessed items of type $Type" -sev Debug

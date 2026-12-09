@@ -16,6 +16,10 @@ function Invoke-CIPPBaselineGlobalSecureAccessCompliantNetwork {
     $PreferIPv4 = $Remediate.preferIPv4 -ne $false
     $LockDown = [int]($Remediate.lockDownClient -ne $false)
     $Enforce = $Remediate.enforce -eq $true
+    # Same resolution as the prepare hook: operator-chosen name, default for baselines saved before the variable existed.
+    $PolicyName = "$($Remediate.policyName)"
+    if (-not $PolicyName) { $PolicyName = 'CIPP: Require compliant network (Global Secure Access)' }
+    $PolicyName = $(try { Get-CIPPTextReplacement -TenantFilter $TenantFilter -Text $PolicyName } catch { $PolicyName })
     $RoleIds = @($Remediate.excludeAdminRoles | ForEach-Object { "$($_.value ?? $_)" } | Where-Object { $_ } | Sort-Object -Unique)
     $UserRefs = @($Remediate.excludeUsers | ForEach-Object { "$($_.value ?? $_)" } | Where-Object { $_ })
     $GroupRefs = @($Remediate.excludeGroups | ForEach-Object { "$($_.value ?? $_)" } | Where-Object { $_ })
@@ -60,7 +64,7 @@ function Invoke-CIPPBaselineGlobalSecureAccessCompliantNetwork {
         $Changed = $true
         $Refresh.Add('NetworkAccess')
     }
-    foreach ($Link in @($TrafficProfile.policies | Where-Object { $_.state -ne 'enabled' })) {
+    foreach ($Link in @(@($TrafficProfile.policies).Where({ $_.state -ne 'enabled' }))) {
         $null = New-GraphPostRequest -uri "$Graph/networkAccess/forwardingProfiles/$($TrafficProfile.id)/policies/$($Link.id)" -tenantid $TenantFilter -type PATCH -body '{"state":"enabled"}' -AsApp $true
         $Changed = $true
         $Refresh.Add('NetworkAccess')
@@ -172,6 +176,12 @@ exit 0
             Write-LogMessage -API 'Baselines' -tenant $TenantFilter -message "Deployed $AppName." -Sev 'Info'
             $Changed = $true
             $Refresh.Add('IntuneMobileApps')
+        } elseif ($AssignTo -ne 'On' -and @(New-GraphGetRequest -uri "$Baseuri/$($Existing[0].id)/assignments" -tenantid $TenantFilter).Count -eq 0) {
+            # A failed assignment (an unresolved group) leaves the app deployed but unassigned: retry it.
+            $null = Set-CIPPAssignedApplication -ApplicationId $Existing[0].id -TenantFilter $TenantFilter -GroupName $AssignTo -ExcludeGroup $ExcludeGroup -Intent 'Required' -AppType 'Win32Lob' -APIName 'Baselines'
+            Write-LogMessage -API 'Baselines' -tenant $TenantFilter -message "Assigned the existing $AppName app, which had no assignments." -Sev 'Info'
+            $Changed = $true
+            $Refresh.Add('IntuneMobileApps')
         }
     }
 
@@ -191,7 +201,7 @@ exit 0
         $MacScript = $MacScript.Replace('CONFIGHASH', $ScriptHash)
         $ScriptName = 'Global Secure Access Client (macOS)'
         $ExistingScript = New-GraphGetRequest -uri "$Graph/deviceManagement/deviceShellScripts?`$select=id,displayName,description&`$expand=assignments" -tenantid $TenantFilter | Where-Object { $_.displayName -eq $ScriptName } | Select-Object -First 1
-        $Unassigned = @($ExistingScript.assignments | Where-Object { $_ }).Count -eq 0
+        $Unassigned = @(@($ExistingScript.assignments).Where({ $_ })).Count -eq 0
         if (-not $ExistingScript -or "$($ExistingScript.description)" -notmatch "\[cfg:$ScriptHash\]" -or $Unassigned) {
             $Script = Add-CIPPMacOSShellScript -TenantFilter $TenantFilter -DisplayName $ScriptName -Description "Installs the Microsoft Global Secure Access client; re-runs daily. Managed by CIPP. [cfg:$ScriptHash]" -ScriptContent $MacScript -ExecutionFrequency 'P1D'
             if ($PolicyAssignTo -ne 'On' -and $Unassigned) {
@@ -301,7 +311,7 @@ exit 0
             }
         }
         if ($Remediate.useDetectedBreakGlass -ne $false) {
-            $Others = @(New-GraphGetRequest -uri "$Graph/identity/conditionalAccess/policies?`$top=999" -tenantid $TenantFilter -AsApp $true | Where-Object { $_.displayName -ne 'CIPP: Require compliant network (Global Secure Access)' })
+            $Others = @(New-GraphGetRequest -uri "$Graph/identity/conditionalAccess/policies?`$top=999" -tenantid $TenantFilter -AsApp $true | Where-Object { $_.displayName -ne $PolicyName })
             $Candidate = Get-CIPPCABreakGlassCandidate -Policies $Others
             if ($Candidate.id) {
                 if ($Candidate.type -eq 'group') { if ($ExcludeGroups -notcontains $Candidate.id) { $ExcludeGroups.Add($Candidate.id) } }
@@ -315,7 +325,7 @@ exit 0
         foreach ($Efp in @(New-GraphGetRequest -uri "$Graph/servicePrincipals?`$filter=displayName eq 'GSA-ExplicitForwardProxy'&`$select=appId" -tenantid $TenantFilter -AsApp $true)) { $ExcludeApps.Add($Efp.appId) }
         $State = if ($Enforce) { 'enabled' } else { 'enabledForReportingButNotEnforced' }
         $Policy = @{
-            displayName   = 'CIPP: Require compliant network (Global Secure Access)'
+            displayName   = $PolicyName
             state         = $State
             conditions    = @{
                 users          = @{ includeUsers = @('All'); excludeUsers = @($ExcludeUsers); includeGroups = @(); excludeGroups = @($ExcludeGroups); includeRoles = @(); excludeRoles = @($RoleIds) }
@@ -332,6 +342,8 @@ exit 0
     }
 
     # Refresh the caches this run wrote to, so the next compare does not read the old copies as drift.
+    # IntunePolicies also writes IntuneConfigurationPolicies, so collecting both reads the settings catalog twice.
+    if ($Refresh.Contains('IntunePolicies')) { $null = $Refresh.RemoveAll({ param($Type) $Type -eq 'IntuneConfigurationPolicies' }) }
     foreach ($CacheType in ($Refresh | Sort-Object -Unique)) {
         $Collector = Get-CIPPBaselineCommand -Name "Set-CIPPDBCache$CacheType"
         if ($Collector) {

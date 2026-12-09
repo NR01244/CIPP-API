@@ -32,10 +32,10 @@ function Invoke-SetAuthMethod {
         $OptionalSettings = @(
             'TAPisUsableOnce', 'TAPMinimumLifetime', 'TAPMaximumLifetime', 'TAPDefaultLifeTime', 'TAPDefaultLength'
             'MicrosoftAuthenticatorSoftwareOathEnabled', 'MicrosoftAuthenticatorDisplayAppInfo', 'MicrosoftAuthenticatorDisplayLocation', 'MicrosoftAuthenticatorCompanionApp'
-            'EmailAllowExternalIdToUseEmailOtp', 'EmailExcludeGroupIds'
+            'EmailAllowExternalIdToUseEmailOtp', 'EmailExcludeGroupIds', 'ExcludeGroupIds'
             'QRCodeLifetimeInDays', 'QRCodePinLength'
             'FIDO2AttestationEnforced', 'FIDO2SelfServiceRegistration', 'VoiceIsOfficePhoneAllowed'
-            'SmsIsUsableForSignIn'
+            'SmsIsUsableForSignIn', 'PasswordAllowChangeAfterSecureSignIn'
         )
         foreach ($Setting in $OptionalSettings) {
             if ($null -ne $Request.Body.$Setting) {

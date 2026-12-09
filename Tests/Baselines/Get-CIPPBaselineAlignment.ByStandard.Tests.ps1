@@ -8,6 +8,7 @@ BeforeAll {
     function ConvertTo-CIPPODataFilterValue { param($Value) "$Value" }
     function Get-CIPPBaselineDefinition { }
     function Get-CIPPBaseline { param($ID) }
+    function Get-Tenants { param([switch]$SkipList) }
     . (Join-Path $BaselinesPath 'Get-CIPPBaselineAlignment.ps1')
     . (Join-Path $BaselinesPath 'Get-CIPPBaselineStageStandards.ps1')
     . (Join-Path $BaselinesPath 'Convert-CIPPBaselineResolvedEntity.ps1')
@@ -90,6 +91,15 @@ Describe 'Get-CIPPBaselineAlignment -ByStandard' {
         @(($r.standards | Where-Object standardName -EQ 'DisableGuests').trend).Count | Should -Be 2
     }
 
+    It 'leaves out tenants excluded in CIPP' {
+        Mock Get-Tenants { [pscustomobject]@{ defaultDomainName = 'T3.com'; customerId = 'id-3' } }
+        $r = Get-CIPPBaselineAlignment -ByStandard
+        @($r.tenants.tenantFilter | Sort-Object) | Should -Be @('t1.com', 't2.com')
+        $r.fleet.total | Should -Be 7
+        @($r.activeDeviations).Count | Should -Be 0
+        @((Get-CIPPBaselineAlignment -TenantScores).tenantFilter | Sort-Object) | Should -Be @('t1.com', 't2.com')
+    }
+
     It "keeps only the baseline's rolled-out standards per tenant stage" {
         $r = Get-CIPPBaselineAlignment -ByStandard -BaselineId 'baseline-a'
         # t2 sits in stage 1, so it gets no stage-2 AuditLog row.
@@ -131,5 +141,30 @@ Describe 'Get-CIPPBaselineAlignment -ByStandard' {
         { Get-CIPPBaselineAlignment -ByStandard -BaselineId 'nope' } | Should -Throw "*'nope' was not found*"
         { Get-CIPPBaselineAlignment -ByStandard -BaselineId 'baseline-a' -Stage 3 } | Should -Throw '*has no stage 3*'
         { Get-CIPPBaselineAlignment -ByStandard -Stage 1 } | Should -Throw '*requires BaselineId*'
+    }
+}
+
+Describe 'Get-CIPPBaselineAlignment -TenantScores' {
+    BeforeEach {
+        Mock Get-CIPPBaselineDefinition { }
+        Mock Get-CIPPAzDataTableEntity { if ($TableName -eq 'BaselineAlignment') { $script:Entities } }
+    }
+
+    It 'scores every tenant from a three-column projection, matching ByStandard' {
+        $Scores = @(Get-CIPPBaselineAlignment -TenantScores)
+        $Full = @((Get-CIPPBaselineAlignment -ByStandard).tenants)
+
+        Should -Invoke Get-CIPPBaselineDefinition -Times 1 -Exactly
+        Should -Invoke Get-CIPPAzDataTableEntity -Times 1 -Exactly -ParameterFilter {
+            $TableName -eq 'BaselineAlignment' -and $Property -contains 'PartitionKey' -and $Property -contains 'RowKey' -and $Property -contains 'Status'
+        }
+        $Scores.Count | Should -Be 3
+        foreach ($Tenant in $Full) {
+            $Score = $Scores | Where-Object tenantFilter -EQ $Tenant.tenantFilter
+            $Score.alignedPercentage | Should -Be $Tenant.alignedPercentage
+            $Score.drift | Should -Be $Tenant.drift
+            $Score.applicable | Should -Be $Tenant.applicable
+        }
+        ($Scores | Where-Object tenantFilter -EQ 't3.com').alignedPercentage | Should -Be 100
     }
 }

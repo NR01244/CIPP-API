@@ -6,7 +6,7 @@ function Get-CIPPBaselineFIDO2PasskeyProfilesState {
         Grades the DEFAULT passkey profile only - other profiles are operator-managed and
         never touched, which is also why the executor rebuilds the profile array preserving
         them. Graded: passkey types, attestation enforcement, whether key restrictions are
-        enforced, their enforcement type, and the sorted AAGUID set.
+        enforced, their enforcement type (only while enforced), and the sorted AAGUID set.
 
         Enforcing key restrictions with no AAGUIDs would lock every authenticator out (allow
         mode) or restrict nothing (block mode) - the classic refused the combination, and it
@@ -26,7 +26,7 @@ function Get-CIPPBaselineFIDO2PasskeyProfilesState {
     $V = $Item.Variables
     $PasskeyTypes = "$($V.PasskeyTypes.value ?? $V.PasskeyTypes)"
     $Attestation = "$($V.AttestationEnforcement.value ?? $V.AttestationEnforcement)"
-    if ([string]::IsNullOrWhiteSpace($PasskeyTypes) -or [string]::IsNullOrWhiteSpace($Attestation)) { return @{ Current = $null } }
+    if ([string]::IsNullOrWhiteSpace($PasskeyTypes) -or [string]::IsNullOrWhiteSpace($Attestation)) { return @{ Current = $null; ConfigError = $true } }
     $EnforceRestrictions = [bool]($V.EnforceKeyRestrictions -eq $true)
     $EnforcementType = "$($V.EnforcementType.value ?? $V.EnforcementType)"
     if ([string]::IsNullOrWhiteSpace($EnforcementType)) { $EnforcementType = 'allow' }
@@ -38,7 +38,7 @@ function Get-CIPPBaselineFIDO2PasskeyProfilesState {
         $AAGUIDs = @($AAGUIDs; '08987058-cadc-4b81-b6e1-30de50dcbe96', '9ddd1817-af5a-4672-a2b9-3e3dd95000a9', '6028b017-b1d4-4c02-b4b3-afcdafc96bb2', 'de1e552d-db1d-4423-a619-566b625cdc84', '90a3ccdf-635c-4729-a248-9b709135078f')
     }
     $AAGUIDs = @($AAGUIDs | Sort-Object -Unique)
-    if ($EnforceRestrictions -and $AAGUIDs.Count -eq 0) { return @{ Current = $null } }
+    if ($EnforceRestrictions -and $AAGUIDs.Count -eq 0) { return @{ Current = $null; ConfigError = $true } }
 
     $DefaultProfile = @($Config.passkeyProfiles) | Where-Object { "$($_.id)" -eq "$($Config.defaultPasskeyProfile)" } | Select-Object -First 1
 
@@ -55,6 +55,8 @@ function Get-CIPPBaselineFIDO2PasskeyProfilesState {
         # exactly which facts a remediation would establish.
         [PSCustomObject]@{ passkeyTypes = ''; attestationEnforcement = ''; keyRestrictionsEnforced = $false; enforcementType = ''; aaGuids = @() }
     }
+    # The restriction type is dormant (and hidden in the form) while restrictions are off
+    if (-not $EnforceRestrictions) { $EnforcementType = $Current.enforcementType }
     # Carried for the executor: the PATCH must resend the whole profile array.
     $Current | Add-Member -NotePropertyName 'allProfiles' -NotePropertyValue @($Config.passkeyProfiles)
     $Current | Add-Member -NotePropertyName 'defaultProfileId' -NotePropertyValue "$($Config.defaultPasskeyProfile)"

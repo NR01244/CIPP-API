@@ -17,8 +17,8 @@ function Get-CIPPBaselineAuthenticationMethodsState {
         here because it depends on the same group resolution the grade used.
 
         A configured group name that resolves to nothing skips that method's targeting
-        grade exactly as the classic skipped it - half-resolved targeting must not drive
-        a write.
+        grade exactly as the classic skipped it, and its remediation leaves the include
+        and exclude targets as they are - half-resolved targeting must not drive a write.
     .FUNCTIONALITY
         Internal
     #>
@@ -60,14 +60,19 @@ function Get-CIPPBaselineAuthenticationMethodsState {
                 ExcludeGroupName = "$($V."$($Method.Key)ExcludeGroup")"
             }
         })
-    if ($Configured.Count -eq 0) { return @{ Current = $null } }
+    # Password is never enabled, disabled or targeted here. Its one setting grades only when
+    # the variable holds a value; blank or absent (every baseline saved before it existed)
+    # changes nothing about what this hook returns.
+    $PasswordChange = "$($V.PasswordChangeAfterSecureSignIn.value ?? $V.PasswordChangeAfterSecureSignIn)"
+    $ManagePasswordChange = $PasswordChange -in @('true', 'false')
+    if ($Configured.Count -eq 0 -and -not $ManagePasswordChange) { return @{ Current = $null; ConfigError = $true } }
 
     $Configs = @{}
     foreach ($Config in @($Policy.authenticationMethodConfigurations)) { $Configs["$($Config.id)"] = $Config }
 
     $Groups = $null
-    $NeedsGroups = @($Configured | Where-Object { $_.Enabled -and (-not [string]::IsNullOrWhiteSpace($_.GroupName) -or -not [string]::IsNullOrWhiteSpace($_.ExcludeGroupName)) }).Count -gt 0
-    if ($NeedsGroups) { $Groups = @(Get-CIPPBaselineCacheRows -TenantFilter $TenantFilter -Type 'Groups') }
+    $NeedsGroups = @($Configured.Where({ $_.Enabled -and (-not [string]::IsNullOrWhiteSpace($_.GroupName) -or -not [string]::IsNullOrWhiteSpace($_.ExcludeGroupName)) })).Count -gt 0
+    if ($NeedsGroups) { $Groups = @(Get-CIPPBaselineCacheRows -TenantFilter $TenantFilter -Type 'Groups' -Fields 'displayName', 'Id') }
     $GroupIdCache = @{}
     $ResolveGroup = {
         param($Name)
@@ -99,8 +104,19 @@ function Get-CIPPBaselineAuthenticationMethodsState {
         }
 
         $Params = @{ AuthenticationMethodId = $Method.RemediationId; Enabled = $Method.Enabled }
-        if ($Method.Enabled) {
-            $Params['GroupIds'] = $(if ($ResolvedGroupIds) { @($ResolvedGroupIds) } else { @('all_users') })
+        if ($ResolvedGroupIds) {
+            $Params['GroupIds'] = @($ResolvedGroupIds)
+        } elseif ($Method.Enabled -and [string]::IsNullOrWhiteSpace($Method.GroupName)) {
+            $Params['GroupIds'] = @('all_users')
+        }
+        if ($Method.Enabled -and -not [string]::IsNullOrWhiteSpace($Method.ExcludeGroupName)) {
+            $ExcludeIds = & $ResolveGroup $Method.ExcludeGroupName
+            if ($ExcludeIds) {
+                $CurrentExcludeIds = @($Config.excludeTargets | ForEach-Object { "$($_.id)" })
+                $Diff = Compare-Object -ReferenceObject @($ExcludeIds | Sort-Object) -DifferenceObject @($CurrentExcludeIds | Sort-Object) -ErrorAction SilentlyContinue
+                if ($Diff) { $Drifts.Add("$($Method.Label): excludeTargets [$($CurrentExcludeIds -join ', ')] should be [$($ExcludeIds -join ', ')]") }
+                $Params['ExcludeGroupIds'] = @($ExcludeIds)
+            }
         }
         switch ($Method.Id) {
             'MicrosoftAuthenticator' {
@@ -166,15 +182,6 @@ function Get-CIPPBaselineAuthenticationMethodsState {
                         if ("$($Config.allowExternalIdToUseEmailOtp)" -ne $ExternalOtp) { $Drifts.Add("$($Method.Label): allowExternalIdToUseEmailOtp should be '$ExternalOtp'") }
                         $Params['EmailAllowExternalIdToUseEmailOtp'] = $ExternalOtp
                     }
-                    if (-not [string]::IsNullOrWhiteSpace($Method.ExcludeGroupName)) {
-                        $ExcludeIds = & $ResolveGroup $Method.ExcludeGroupName
-                        if ($ExcludeIds) {
-                            $CurrentExcludeIds = @($Config.excludeTargets | ForEach-Object { "$($_.id)" })
-                            $Diff = Compare-Object -ReferenceObject @($ExcludeIds | Sort-Object) -DifferenceObject @($CurrentExcludeIds | Sort-Object) -ErrorAction SilentlyContinue
-                            if ($Diff) { $Drifts.Add("$($Method.Label): excludeTargets [$($CurrentExcludeIds -join ', ')] should be [$($ExcludeIds -join ', ')]") }
-                            $Params['EmailExcludeGroupIds'] = @($ExcludeIds)
-                        }
-                    }
                 }
             }
         }
@@ -182,6 +189,17 @@ function Get-CIPPBaselineAuthenticationMethodsState {
         if ($Drifts.Count -gt 0) {
             foreach ($Drift in $Drifts) { $AllDrifts.Add($Drift) }
             $RemediationSets.Add([PSCustomObject]@{ Label = $Method.Label; Params = $Params })
+        }
+    }
+
+    if ($ManagePasswordChange -and $Configs['Password']) {
+        $DesiredPasswordChange = [System.Convert]::ToBoolean($PasswordChange)
+        # Absent (feature not rolled out to the tenant yet) reads as the Microsoft default, false.
+        $CurrentPasswordChange = [bool]$Configs['Password'].allowPasswordChangeAfterSecureSignIn
+        if ($CurrentPasswordChange -ne $DesiredPasswordChange) {
+            $AllDrifts.Add("Password: allowPasswordChangeAfterSecureSignIn '$CurrentPasswordChange' should be '$DesiredPasswordChange'")
+            # Enabled is mandatory on the helper but never written for the Password method.
+            $RemediationSets.Add([PSCustomObject]@{ Label = 'Password'; Params = @{ AuthenticationMethodId = 'Password'; Enabled = $true; PasswordAllowChangeAfterSecureSignIn = $DesiredPasswordChange } })
         }
     }
 

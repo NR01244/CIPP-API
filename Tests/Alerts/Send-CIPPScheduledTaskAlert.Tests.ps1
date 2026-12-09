@@ -50,7 +50,7 @@ Describe 'Send-CIPPScheduledTaskAlert - PSA snooze links' {
             Name              = 'Users without MFA'
             Command           = 'Get-CIPPAlertNoCAConfig'
             PostExecution     = 'psa'
-            AlertComment      = 'Please review these accounts.'
+            AlertComment      = "Please review these accounts.`nSee http://intranet/kb/42."
             PsaTicketStrategy = ''
             Parameters        = '{}'
         }
@@ -143,6 +143,17 @@ Describe 'Send-CIPPScheduledTaskAlert - PSA snooze links' {
             $script:SentAlerts[0].HTMLContent | Should -Match 'user1@contoso.com'
             $script:SentAlerts[0].HTMLContent | Should -Match 'user2@contoso.com'
             $script:SentAlerts[0].HTMLContent | Should -Match 'Please review these accounts\.'
+            $script:SentAlerts[0].HTMLContent | Should -Match ([regex]::Escape('accounts.<br>See <a href="http://intranet/kb/42">http://intranet/kb/42</a>.'))
+        }
+
+        It 'puts only the snooze key field in each link, not the whole item' {
+            $script:LinkTicketsToUsers = $false
+
+            Send-CIPPScheduledTaskAlert -Results $script:Results -TaskInfo $script:TaskInfo -TenantFilter 'contoso.com' -TaskType 'Alert'
+
+            $KeyOnly = [System.Web.HttpUtility]::UrlEncode('{"UserPrincipalName":"user1@contoso.com"}')
+            $script:SentAlerts[0].HTMLContent | Should -Match ([regex]::Escape("data=$KeyOnly&"))
+            $script:SentAlerts[0].HTMLContent | Should -Not -Match 'User\+One'
         }
 
         It 'honours a per-task consolidated strategy over the global toggle' {
@@ -315,6 +326,16 @@ Describe 'Send-CIPPScheduledTaskAlert - display title' {
         $Body | Should -Not -Match 'Acme Corp'
         $Body | Should -Not -Match 'Sharepoint Allowance is over 90%'
         $script:SentAlerts[0].Title | Should -Be 'SharePoint quota high - contoso.com'
+    }
+
+    It 'replaces variables in CustomSubject for both the body and the title' {
+        Mock -CommandName Get-CIPPTextReplacement -MockWith { param($Text, $TenantFilter) $Text -replace '%tenantname%', 'Contoso' }
+        $script:TaskInfo.CustomSubject = '%tenantname% has %resultcount% quota alert(s)'
+
+        Send-CIPPScheduledTaskAlert -Results $script:Results -TaskInfo $script:TaskInfo -TenantFilter 'contoso.com' -TaskType 'Alert'
+
+        $script:SentAlerts[0].HTMLContent | Should -Match 'Contoso has 1 quota alert\(s\)'
+        $script:SentAlerts[0].Title | Should -Be 'Contoso has 1 quota alert(s) - contoso.com'
     }
 
     It 'keeps the full task Name for non-Alert scheduled tasks' {

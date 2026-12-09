@@ -12,7 +12,7 @@ function New-CIPPOneDriveShortCut {
         [string]$Destination = 'root',
         [string]$ShortcutName
     )
-    Write-Host "Received $Username and $UserId. We're using $URL and $TenantFilter (destination=$Destination)"
+    Write-Information "Received $Username and $UserId. We're using $URL and $TenantFilter (destination=$Destination)"
     try {
         # OneDrive item-name rules; rejected rather than stripped so the admin sees what to fix
         if (-not [string]::IsNullOrWhiteSpace($ShortcutName)) {
@@ -35,7 +35,7 @@ function New-CIPPOneDriveShortCut {
             $ServerRelativePath = [Uri]::UnescapeDataString($matches[1])
             $ParsedUri = [System.Uri]$URL
             $URL = "$($ParsedUri.Scheme)://$($ParsedUri.Host)$ServerRelativePath"
-            Write-Host "Resolved browser URL to: $URL"
+            Write-Information "Resolved browser URL to: $URL"
         }
 
         # Strip list view paths so Shared Documents/Forms/AllItems.aspx resolves as the library
@@ -51,17 +51,18 @@ function New-CIPPOneDriveShortCut {
         if ($AbsPath -match '^/(sites|teams)/') {
             $Parts = @($AbsPath.TrimStart('/') -split '/')
             for ($i = $Parts.Length; $i -ge 2; $i--) {
-                $Candidates.Add('/' + ($Parts[0..($i - 1)] -join '/'))
+                $Candidates.Add(':/' + ($Parts[0..($i - 1)] -join '/'))
             }
         } elseif ($AbsPath -match '^(?<od>/personal/[^/]+)') {
-            $Candidates.Add($Matches['od'])
+            $Candidates.Add(':' + $Matches['od'])
         } else {
-            throw "Could not parse a SharePoint site path from URL: $URL"
+            # Tenant root site collection, addressed by hostname alone
+            $Candidates.Add('')
         }
 
         foreach ($Candidate in $Candidates) {
             try {
-                $SiteInfo = New-GraphGetRequest -uri "https://graph.microsoft.com/beta/sites/${Hostname}:${Candidate}?`$select=id,displayName,webUrl" -tenantid $TenantFilter -asapp $true
+                $SiteInfo = New-GraphGetRequest -uri "https://graph.microsoft.com/beta/sites/${Hostname}${Candidate}?`$select=id,displayName,webUrl" -tenantid $TenantFilter -asapp $true
                 if ($SiteInfo.id) { break }
             } catch {
                 $SiteInfo = $null
@@ -159,7 +160,7 @@ function New-CIPPOneDriveShortCut {
         } elseif ($Created.name) {
             $ShortcutDisplayName = $Created.name
         }
-        Write-LogMessage -API $APIName -headers $Headers -message "Created OneDrive shortcut called $ShortcutDisplayName for $Username in $DestinationLabel" -Sev 'info'
+        Write-LogMessage -API $APIName -headers $Headers -message "Created OneDrive shortcut called $ShortcutDisplayName for $Username in $DestinationLabel" -Sev 'Info'
         return "Successfully created OneDrive Shortcut for $Username called $ShortcutDisplayName in $DestinationLabel"
     } catch {
         $ErrorMessage = Get-CippException -Exception $_

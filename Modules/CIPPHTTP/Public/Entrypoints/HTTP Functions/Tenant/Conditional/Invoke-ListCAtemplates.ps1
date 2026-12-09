@@ -52,7 +52,7 @@ function Invoke-ListCAtemplates {
                                     GUID     = $_.GUID
                                     package  = $_.Package
                                     source   = $_.Source
-                                    isSynced = (![string]::IsNullOrEmpty($_.SHA))
+                                    isSynced = (![string]::IsNullOrEmpty($_.SHA) -and $_.ManualImport -ne $true)
                                 }) -Force
                             $data
                         } catch {
@@ -62,7 +62,9 @@ function Invoke-ListCAtemplates {
         } | Sort-Object -Property label)
     } else {
         if ($GUID) {
-            $SafeGUID = ConvertTo-CIPPODataFilterValue -Value $GUID -Type Guid
+            # The GUID column is '<guid>.CATemplate.json' for the templates imported from Config above, so it
+            # is not always a bare GUID. Accept the value the list publishes and escape it like the other readers.
+            $SafeGUID = ConvertTo-CIPPODataFilterValue -Value $GUID -Type String
             $Filter = "PartitionKey eq 'CATemplate' and GUID eq '$SafeGUID'"
             $RawTemplates = (Get-CIPPAzDataTableEntity @Table -Filter $Filter)
         }
@@ -76,7 +78,7 @@ function Invoke-ListCAtemplates {
                 $data | Add-Member -NotePropertyMembers ([ordered]@{
                         GUID     = $row.GUID
                         source   = $row.Source
-                        isSynced = (![string]::IsNullOrEmpty($row.SHA))
+                        isSynced = (![string]::IsNullOrEmpty($row.SHA) -and $row.ManualImport -ne $true)
                         package  = $row.Package
                     }) -Force
                 $data

@@ -27,7 +27,6 @@ function Get-CIPPTenantAlignment {
     $TemplateTable = Get-CippTable -tablename 'templates'
     $TemplateFilter = "PartitionKey eq 'StandardsTemplateV2'"
     $TenantGroups = Get-TenantGroups
-    $DriftTable = Get-CippTable -tablename 'tenantDrift'
 
     try {
         # Get all standard templates
@@ -286,7 +285,7 @@ function Get-CIPPTenantAlignment {
 
                         if ($CATemplate.'TemplateList-Tags') {
                             foreach ($Tag in $CATemplate.'TemplateList-Tags') {
-                                Write-Host "Processing CA Tag: $($Tag.value)"
+                                Write-Information "Processing CA Tag: $($Tag.value)"
                                 $CAActions = if ($CATemplate.action) { $CATemplate.action } else { @() }
                                 $CAReportingEnabled = ($CAActions | Where-Object { $_.value -and ($_.value.ToLower() -eq 'report' -or $_.value.ToLower() -eq 'remediate') }).Count -gt 0
                                 $TagValue = if ($Tag.value) { $Tag.value } else { $Tag }
@@ -388,12 +387,10 @@ function Get-CIPPTenantAlignment {
                 if ($IsDriftTemplate) {
                     if (-not $TenantDriftStatusesCache.ContainsKey($TenantName)) {
                         try {
-                            $DriftFilter = "PartitionKey eq '$TenantName'"
-                            $DriftEntities = Get-CIPPAzDataTableEntity @DriftTable -Filter $DriftFilter
-                            foreach ($DriftEntity in $DriftEntities) {
-                                if ($DriftEntity.StandardName) {
-                                    $TenantDriftStatuses[$DriftEntity.StandardName] = $DriftEntity.Status
-                                }
+                            $DriftLookup ??= Get-CIPPTenantLookup
+                            $DriftStates = (Get-CIPPTenantDriftState -TenantFilter $TenantName -Lookup $DriftLookup).States
+                            foreach ($DriftName in $DriftStates.Keys) {
+                                $TenantDriftStatuses[$DriftName] = $DriftStates[$DriftName].Status
                             }
                         } catch {
                             Write-Warning "Failed to get drift states for $TenantName $($_.Exception.Message)"

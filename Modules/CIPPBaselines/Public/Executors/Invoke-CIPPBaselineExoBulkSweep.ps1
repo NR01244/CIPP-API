@@ -43,17 +43,6 @@ function Invoke-CIPPBaselineExoBulkSweep {
         $Current
     )
 
-    $Expand = {
-        param($Template, $Object)
-        $Json = ConvertTo-Json -Compress -Depth 100 -InputObject $Template
-        foreach ($Property in $Object.PSObject.Properties) {
-            $Token = '%{0}%' -f $Property.Name
-            $Json = $Json.Replace(('"{0}"' -f $Token), (ConvertTo-Json -Compress -Depth 100 -InputObject $Property.Value))
-            $Json = $Json.Replace($Token, "$($Property.Value)")
-        }
-        $Json | ConvertFrom-Json
-    }
-
     $Attempted = 0
     $Failed = 0
     $FailureDetail = [System.Collections.Generic.List[string]]::new()
@@ -65,13 +54,13 @@ function Invoke-CIPPBaselineExoBulkSweep {
         if (-not ($Current -and $Current.PSObject.Properties.Name -contains $From)) {
             throw "ExoBulkSweep: the prepare hook produced no '$From' set to sweep."
         }
-        $Objects = @($Current.$From | Where-Object { $_ })
+        $Objects = @(@($Current.$From).Where({ $_ }))
         if ($Objects.Count -eq 0) { continue }
         if (-not $Write.cmdlet) { throw 'ExoBulkSweep: a write group declares no cmdlet.' }
 
         $Requests = foreach ($Object in $Objects) {
             $Parameters = @{}
-            foreach ($Property in (& $Expand ($Write.params ?? [PSCustomObject]@{}) $Object).PSObject.Properties) {
+            foreach ($Property in (Expand-CIPPBaselineToken -Template ($Write.params ?? [PSCustomObject]@{}) -Values $Object).PSObject.Properties) {
                 $Parameters[$Property.Name] = $Property.Value
             }
             @{
@@ -99,7 +88,7 @@ function Invoke-CIPPBaselineExoBulkSweep {
         throw "ExoBulkSweep: all $Attempted writes failed. $($FailureDetail | Select-Object -First 1)"
     }
 
-    foreach ($CacheType in @($Remediate.refreshCache | Where-Object { $_ })) {
+    foreach ($CacheType in @(@($Remediate.refreshCache).Where({ $_ }))) {
         $Collector = Get-CIPPBaselineCommand -Name "Set-CIPPDBCache$CacheType"
         if (-not $Collector) { continue }
         try {

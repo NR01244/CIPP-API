@@ -52,4 +52,7 @@ function Initialize-CippRequestContext {
     $script:CippUserRolesStorage.Value = @{}
     $script:CippAllowedPermissionsStorage.Value = $null
     $script:CippRealtimeUser = $null
+    $script:CippApiClientMemo = $null
+    $script:CippAuthorisedTenantMemo = $null
+    $script:CIPPVariableMemo = $null
 }

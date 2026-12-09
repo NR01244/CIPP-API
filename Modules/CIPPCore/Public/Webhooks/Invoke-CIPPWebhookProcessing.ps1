@@ -76,7 +76,7 @@ function Invoke-CippWebhookProcessing {
             Write-LogMessage -API $APIName -tenant $TenantFilter -message "Audit log $($Data.Id) matched a $(if ($NewerEvent) { 'claim for an earlier event' } else { 'claim older than 7 days' }). Treating it as a new event." -sev 'Info'
             Add-CIPPAzDataTableEntity @AuditLogTable -Entity $ClaimRow -Force
         } else {
-            Write-Host "Audit log $($Data.Id) already claimed or already processed. Skipping."
+            Write-Information "Audit log $($Data.Id) already claimed or already processed. Skipping."
             return
         }
     }
@@ -108,7 +108,7 @@ function Invoke-CippWebhookProcessing {
             Tenant  = $Tenant
         }
     }
-    Write-Host "Received data. Our Action List is $($Data.CIPPAction)"
+    Write-Information "Received data. Our Action List is $($Data.CIPPAction)"
 
     $ActionList = ($Data.CIPPAction | ConvertFrom-Json -ErrorAction SilentlyContinue).value
     $ActionResults = foreach ($action in $ActionList) {
@@ -123,7 +123,7 @@ function Invoke-CippWebhookProcessing {
                 try {
                     Set-CIPPSignInState -TenantFilter $TenantFilter -User $Data.UserId -AccountEnabled $false -APIName 'Alert Engine' -Headers 'Alert Engine'
                 } catch {
-                    Write-Host "Failed to disable user $($Data.UserId)`: $($_.Exception.Message)"
+                    Write-Information "Failed to disable user $($Data.UserId)`: $($_.Exception.Message)"
                 }
             }
             'becremediate' {
@@ -138,7 +138,7 @@ function Invoke-CippWebhookProcessing {
                     $ContainmentRows = Invoke-CIPPBecContainment -TenantFilter $TenantFilter -UserId $Data.UserId -UserPrincipalName $Username -Actions $BecActions -Confirmed -Redacted -Headers 'Alert Engine' -APIName 'Alert Engine'
                     foreach ($Row in @($ContainmentRows)) { "$($Row.Action) ($($Row.state)): $($Row.resultText)" }
                 } catch {
-                    Write-Host "BEC containment failed for $Username`: $($_.Exception.Message)"
+                    Write-Information "BEC containment failed for $Username`: $($_.Exception.Message)"
                     "BEC containment failed for $Username`: $($_.Exception.Message)"
                 }
                 "Completed BEC Remediate for $Username"
@@ -154,7 +154,7 @@ function Invoke-CippWebhookProcessing {
                 & $action.command.value @CommandSplat
             }#>
             default {
-                Write-Host "Unknown action: $action"
+                Write-Information "Unknown action: $action"
             }
         }
     }
@@ -226,7 +226,34 @@ function Invoke-CippWebhookProcessing {
         }
     }
 
-    Write-Host 'Going to create the content'
+    # Device the record is about, for PSA extensions that can attach one. The GUID mapper replaces
+    # a device object id with the Entra device record ({id, displayName, deviceId}) under a CIPP-
+    # prefixed property; sign-in records carry the device in DeviceProperties instead. Groups and
+    # service principals also map to objects, so only a record carrying deviceId counts.
+    $AffectedDevice = $null
+    foreach ($Property in $Data.PSObject.Properties) {
+        if ($Property.Name -notlike 'CIPP*' -or $null -eq $Property.Value -or $Property.Value -is [string]) { continue }
+        $Candidate = $Property.Value
+        if ($Candidate.PSObject.Properties['deviceId'] -and $Candidate.deviceId) {
+            $AffectedDevice = [pscustomobject]@{
+                EntraDeviceId = "$($Candidate.deviceId)"
+                DisplayName   = $Candidate.displayName
+            }
+            break
+        }
+    }
+    if (-not $AffectedDevice -and $Data.CIPPDeviceProperties) {
+        $DeviceProps = try { $Data.CIPPDeviceProperties | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+        $SignInDeviceId = ($DeviceProps | Where-Object { $_.Name -eq 'Id' } | Select-Object -First 1).Value
+        if ($SignInDeviceId -match $GuidRegex) {
+            $AffectedDevice = [pscustomobject]@{
+                EntraDeviceId = $SignInDeviceId
+                DisplayName   = ($DeviceProps | Where-Object { $_.Name -eq 'DisplayName' } | Select-Object -First 1).Value
+            }
+        }
+    }
+
+    Write-Information 'Going to create the content'
     foreach ($action in $ActionList ) {
         switch ($action) {
             'generatemail' {
@@ -237,9 +264,9 @@ function Invoke-CippWebhookProcessing {
                     HTMLContent  = $GenerateEmail.htmlcontent
                     TenantFilter = $TenantFilter
                 }
-                Write-Host 'Going to send the mail'
+                Write-Information 'Going to send the mail'
                 Send-CIPPAlert @CIPPAlert
-                Write-Host 'email should be sent'
+                Write-Information 'email should be sent'
             }
             'generatePSA' {
                 $GeneratePSA = New-CIPPAlertTemplate -format 'psa' -data $Data -ActionResults $ActionResults -CIPPURL $CIPPURL -Tenant $Tenant.defaultDomainName -AuditLogLink $AuditLogLink -AlertComment $AlertComment -CustomSubject $Data.CIPPCustomSubject
@@ -251,6 +278,9 @@ function Invoke-CippWebhookProcessing {
                 }
                 if ($AffectedUser) {
                     $CIPPAlert.AffectedUser = $AffectedUser
+                }
+                if ($AffectedDevice) {
+                    $CIPPAlert.AffectedDevice = $AffectedDevice
                 }
                 # Per-alert priority rides on the record rather than a function parameter, the same
                 # way CustomSubject does above - this function has a second caller
@@ -270,7 +300,7 @@ function Invoke-CippWebhookProcessing {
                     SchemaSource    = 'Audit Log Alert'
                     InvokingCommand = 'Start-AuditLogProcessingOrchestrator'
                 }
-                Write-Host 'Sending Webhook Content'
+                Write-Information 'Sending Webhook Content'
                 Send-CIPPAlert @CippAlert
             }
         }

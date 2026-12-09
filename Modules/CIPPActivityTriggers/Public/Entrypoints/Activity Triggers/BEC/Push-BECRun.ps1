@@ -58,15 +58,21 @@ function Push-BECRun {
             return
         }
         $Heuristics = Get-CIPPBecHeuristics
-        $WindowDays = [int]($Heuristics.window.days ?? 7)
-        # A user licensed for Entra ID P1/P2 gets the 30-day window those plans keep sign-in and directory audit logs for.
-        try {
-            $UserPlans = New-GraphGetRequest -uri "https://graph.microsoft.com/v1.0/users/$($SuspectUser)?`$select=assignedPlans" -tenantid $TenantFilter -AsApp $true
-            if (@($UserPlans.assignedPlans | Where-Object { $_.service -eq 'AADPremiumService' -and $_.capabilityStatus -eq 'Enabled' }).Count -gt 0) {
-                $WindowDays = [int]($Heuristics.window.premiumDays ?? $WindowDays)
+        # The window the technician chose when starting the run (1-30 days) wins; anything else is decided here.
+        $RequestedWindow = $Item.WindowDays -as [int]
+        if ($RequestedWindow -ge 1 -and $RequestedWindow -le 30) {
+            $WindowDays = $RequestedWindow
+        } else {
+            $WindowDays = [int]($Heuristics.window.days ?? 7)
+            # A user licensed for Entra ID P1/P2 gets the 30-day window those plans keep sign-in and directory audit logs for.
+            try {
+                $UserPlans = New-GraphGetRequest -uri "https://graph.microsoft.com/v1.0/users/$($SuspectUser)?`$select=assignedPlans" -tenantid $TenantFilter -AsApp $true
+                if (@($UserPlans.assignedPlans | Where-Object { $_.service -eq 'AADPremiumService' -and $_.capabilityStatus -eq 'Enabled' }).Count -gt 0) {
+                    $WindowDays = [int]($Heuristics.window.premiumDays ?? $WindowDays)
+                }
+            } catch {
+                Write-Information "BEC: could not read the plans of $SuspectUser, using the $WindowDays-day window: $($_.Exception.Message)"
             }
-        } catch {
-            Write-Information "BEC: could not read the plans of $SuspectUser, using the $WindowDays-day window: $($_.Exception.Message)"
         }
         $endDate = (Get-Date).ToUniversalTime()
         $startDate = $endDate.AddDays(-$WindowDays)
@@ -75,7 +81,16 @@ function Push-BECRun {
         Set-CIPPBecRunState -CaseId $CaseId -Section '00-Run' -Values @{ UserName = $UserName; StartDate = $startDate.ToString('o'); EndDate = $endDate.ToString('o'); WindowDays = $WindowDays }
         $State = @{ Completeness = [ordered]@{} }
     } else {
-        $State = Get-CIPPBecRunState -CaseId $CaseId
+        # Only what this phase reads is built (Score reads everything); Push-BECRun.Tests checks the lists against each phase
+        $StateNames = @('UserName', 'WindowDays', 'StartDate', 'EndDate'; switch ($Key) {
+                { $_ -in @('MailboxRules', 'Activity') } { 'AuditLogEnabled' }
+                'MailboxInventory' { 'PermissionsLog' }
+                'ReceivedMail' { 'AcceptedDomains' }
+                'Directory' { 'UsageLocation' }
+                { $_ -in @('IPAnalysis', 'IPPeers') } { 'SuspectUserSignIns', 'NonInteractiveSignIns', 'RuleChangesLog', 'PermissionsLog', 'SafelistChanges', 'SharingChanges', 'TransportRuleChanges', 'DirectoryAudits', 'SentMessages', 'SentMessageAnalysis', 'MailActivity', 'RulesLog', 'UsageLocation', 'TravelWindows', 'IPBaseline' }
+                'AttackerActivity' { 'IPVerdicts', 'IPPeers', 'ReceivedSubjects', 'SentSubjects', 'SuspectUserSignIns', 'NonInteractiveSignIns', 'MailRecords', 'SharingChanges', 'SuspectUserDetail', 'PermissionsLog', 'MailActivity' }
+            })
+        $State = if ($Key -eq 'Score') { Get-CIPPBecRunState -CaseId $CaseId } else { Get-CIPPBecRunState -CaseId $CaseId -Name $StateNames }
         # the first phase never started the run (no resolvable UPN), so there is nothing to add to
         if ([string]::IsNullOrWhiteSpace([string]$State.UserName)) {
             Write-Information "BEC: case $CaseId has no run state; skipping phase $Key"
@@ -98,7 +113,7 @@ function Push-BECRun {
     }
     # Every array read from the state goes through here: a phase that failed left the value unset, and @($null) is one row.
     # The leading comma keeps a one-row array an array when it leaves the scriptblock.
-    $Rows = { param($Name) , @($State[$Name] | Where-Object { $_ }) }
+    $Rows = { param($Name) , @(@($State[$Name]).Where({ $_ })) }
     $AuditPages = [int]($Heuristics.caps.auditLogPages ?? 10)
 
     # Completeness marker per collector: { Complete, Cap, Error, Skipped, Requirement, Count }.
@@ -251,7 +266,7 @@ function Push-BECRun {
                 try {
                     # Every interactive sign-in in the window, paged to the end: the score's foreign sign-in
                     # signals count these, so a newest-N cut would hide the first foreign access.
-                    $SuspectUserSignIns = @((Search-CIPPBecSignIn -TenantFilter $TenantFilter -Filter "userId eq '$SuspectUser'" -StartDate $startDate -AsApp $false).Rows | Select-Object @{ Name = 'CreatedDateTime'; Expression = $SignInDate },
+                    $SuspectUserSignIns = @((Search-CIPPBecSignIn -TenantFilter $TenantFilter -Filter "userId eq '$SuspectUser'" -StartDate $startDate -AsApp $false -Select 'id,createdDateTime,resourceDisplayName,clientAppUsed,conditionalAccessStatus,status,ipAddress,location,autonomousSystemNumber,riskLevelDuringSignIn,riskEventTypes_v2,userAgent,deviceDetail,sessionId,uniqueTokenIdentifier,appId').Rows | Select-Object @{ Name = 'CreatedDateTime'; Expression = $SignInDate },
                         id,
                         @{ Name = 'AppDisplayName'; Expression = { $_.resourceDisplayName } },
                         @{ Name = 'ClientAppUsed'; Expression = { $_.clientAppUsed } },
@@ -275,7 +290,10 @@ function Push-BECRun {
                         @{ Name = 'SessionId'; Expression = { $_.sessionId } },
                         @{ Name = 'UniqueTokenId'; Expression = { $_.uniqueTokenIdentifier } },
                         # the CIPP application's own sign-ins (its service account) are not the user's or an attacker's
-                        @{ Name = 'AppId'; Expression = { $_.appId } })
+                        @{ Name = 'AppId'; Expression = { $_.appId } },
+                        # set by the score step
+                        @{ Name = 'ForeignLocation'; Expression = { $null } },
+                        @{ Name = 'IPVerdict'; Expression = { $null } })
                     & $Mark 'SignIns' ([pscustomobject]@{ Complete = $true; Cap = $null; Error = $null; Count = $SuspectUserSignIns.Count })
                 } catch {
                     $SuspectUserSignIns = @()
@@ -302,7 +320,7 @@ function Push-BECRun {
                 # Inbox-rule, safelist and sharing changes are all user-scoped to the same mailbox and window;
                 # only their operations differ, and the unified-audit-log session is the slow part. One combined
                 # search feeds all three (partitioned by operation locally) instead of three separate sessions.
-                $RuleOps = @('New-InboxRule', 'Set-InboxRule', 'Remove-InboxRule', 'UpdateInboxRules')
+                $RuleOps = @('New-InboxRule', 'Set-InboxRule', 'Remove-InboxRule', 'Enable-InboxRule', 'UpdateInboxRules')
                 $SafelistOps = @('Set-MailboxJunkEmailConfiguration')
                 $SharingOps = @('SharingSet', 'SharingInvitationCreated', 'AnonymousLinkCreated', 'AnonymousLinkUpdated', 'SecureLinkCreated', 'SecureLinkUpdated', 'AddedToSecureLink', 'CompanyLinkCreated')
                 $ChangeSearch = $null
@@ -356,7 +374,8 @@ function Push-BECRun {
                 }
 
                 # inbox rules carry no timestamps, so 'recent' = name-matches an audit event in the window; Outlook-client changes (UpdateInboxRules) carry no rule name and stay unflagged
-                $RecentRuleNames = @($RuleChangesLog | Where-Object { $_.Operation -in 'New-InboxRule', 'Set-InboxRule' } | ForEach-Object { ($_.RuleName -split '\\')[-1] })
+                # Enable-InboxRule counts because re-enabling an old forwarder makes it live again
+                $RecentRuleNames = @($RuleChangesLog | Where-Object { $_.Operation -in 'New-InboxRule', 'Set-InboxRule', 'Enable-InboxRule' } | ForEach-Object { ($_.RuleName -split '\\')[-1] })
                 $LowVisibilityRegex = [string]$Heuristics.inboxRules.lowVisibilityFolderRegex
                 $SensitiveNameRegex = [string]$Heuristics.inboxRules.sensitiveNameRegex
                 $SensitiveKeywordRegex = [string]$Heuristics.inboxRules.sensitiveKeywordRegex
@@ -571,7 +590,7 @@ function Push-BECRun {
             }
 
             'Tenant' {
-                $HasIntune = & $HasPlan 'INTUNE_A', 'MDM_Services', 'EMS', 'SCCM', 'MICROSOFTINTUNEPLAN1'
+                $HasIntune = & $HasPlan 'INTUNE_A', 'MDM_Services', 'EMS', 'SCCM', 'MICROSOFTINTUNEPLAN1', 'INTUNE_EDU'
                 # The rogue-application catalog (CIPP MaliciousApps.json + the Huntress feed) keyed by lowercase
                 # appId; shared with the consent collector so every section matches the same list.
                 $RogueAppFeed = Get-CIPPBecRogueAppFeed
@@ -867,8 +886,9 @@ function Push-BECRun {
                 Write-Information 'Full scope: risk state'
                 $Risk = if ($HasEntraP2) { & $Collect 'RiskState' { Get-CIPPBecRiskState -TenantFilter $TenantFilter -UserId $SuspectUser -StartDate $startDate } } else { & $Skip 'requires Entra ID P2 (Identity Protection)' }
                 & $Mark 'RiskState' $Risk
-                # MailRecords: the raw records, for the attacker-activity pass (not part of the case)
-                & $Save @{ MailActivity = @($Activity.Data); MailActivitySummary = $Activity.Summary; MailRecords = @($Activity.Records | Where-Object { $_ }); RiskState = $Risk.Data }
+                & $Save @{ MailActivity = @($Activity.Data); MailActivitySummary = $Activity.Summary; RiskState = $Risk.Data }
+                # The raw records are for the attacker-activity pass only (not part of the case), so they get a row no other phase reads
+                Set-CIPPBecRunState -CaseId $CaseId -Section 'z-MailRecords' -Values @{ MailRecords = @($Activity.Records | Where-Object { $_ }) }
             }
 
             { $_ -in @('IPAnalysis', 'IPPeers') } {
@@ -953,16 +973,14 @@ function Push-BECRun {
                     & $Mark 'SignInBaseline' $IPAnalysis; & $Mark 'IPGuidance' $IPAnalysis; & $Mark 'IPVerdicts' $IPAnalysis
                     $IPVerdicts = @(); $IPBaseline = $null; $IPGuidance = @(); $IPPeers = @()
                 }
-                Set-CIPPBecIPVerdictStamp -Results $IPDraft -Verdicts $IPVerdicts
-                # the stamped rows replace the earlier phases' copies
+                # the stamped rows replace the earlier phases' copies; the sign-ins, much the largest, are stamped by Score instead
+                Set-CIPPBecIPVerdictStamp -Results ($IPDraft | Select-Object -Property * -ExcludeProperty SuspectUserSignIns, NonInteractiveSignIns) -Verdicts $IPVerdicts
                 & $Save @{
                     IPVerdicts            = $IPVerdicts
                     IPBaseline            = $IPBaseline
                     IPGuidance            = $IPGuidance
                     IPPeers               = $IPPeers
                     IPTechnicians         = $TechnicianIPs
-                    SuspectUserSignIns    = $SuspectUserSignIns
-                    NonInteractiveSignIns = $NonInteractiveSignIns
                     RuleChangesLog        = $RuleChangesLog
                     PermissionsLog        = $PermissionsLog
                     SafelistChanges       = $SafelistChanges
@@ -1083,8 +1101,32 @@ function Push-BECRun {
                             ForeignLocation = (& $TestForeign $Geo.CountryOrRegion $Row.Received)
                         }) -Force
                 }
-                foreach ($Row in @($SuspectUserSignIns) + @($NonInteractiveSignIns)) {
-                    $Row | Add-Member -NotePropertyName 'ForeignLocation' -NotePropertyValue (& $TestForeign $Row.Country $Row.CreatedDateTime) -Force
+                # verdict and location on every sign-in, inline: tens of thousands of rows on a busy user. The rows carry
+                # both fields from collection, so this is a plain assignment; rows saved before they did take Add-Member.
+                $VerdictOf = @{}
+                foreach ($Verdict in (& $Rows 'IPVerdicts')) { if ($Verdict.IP) { $VerdictOf[[string]$Verdict.IP] = [string]$Verdict.Verdict } }
+                $HostOf = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+                $HasTravel = $TravelWindows.Count -gt 0
+                foreach ($SignInSet in @(, $SuspectUserSignIns) + @(, $NonInteractiveSignIns)) {
+                    $Fields = $SignInSet.Count -gt 0 -and $null -ne $SignInSet[0].PSObject.Properties['IPVerdict'] -and $null -ne $SignInSet[0].PSObject.Properties['ForeignLocation']
+                    foreach ($Row in $SignInSet) {
+                        $Raw = [string]$Row.IPAddress
+                        $IP = $HostOf[$Raw]
+                        if ($null -eq $IP) { $IP = [string](ConvertTo-CIPPBecHostAddress -Address $Raw); $HostOf[$Raw] = $IP }
+                        $Verdict = if ($IP) { $VerdictOf[$IP] }
+                        $Country = $Row.Country
+                        $Foreign = if (-not $UsageLocation -or [string]::IsNullOrWhiteSpace($Country) -or $Country -eq 'Unknown') { $null }
+                        elseif ($Country -eq $UsageLocation) { $false }
+                        elseif ($HasTravel -and (Find-CIPPBecApprovedTravel -TravelWindows $TravelWindows -Country $Country -When $Row.CreatedDateTime)) { $false }
+                        else { $true }
+                        if ($Fields) {
+                            if ($Verdict) { $Row.IPVerdict = $Verdict }
+                            $Row.ForeignLocation = $Foreign
+                        } else {
+                            if ($Verdict) { $Row | Add-Member -NotePropertyName 'IPVerdict' -NotePropertyValue $Verdict -Force }
+                            $Row | Add-Member -NotePropertyName 'ForeignLocation' -NotePropertyValue $Foreign -Force
+                        }
+                    }
                 }
 
                 # activity from a relay, a Microsoft service or the user's own device is not foreign activity, wherever it geolocates

@@ -63,6 +63,13 @@ function Invoke-ListCustomVariables {
                 Category    = 'tenant'
             },
             @{
+                Name        = 'initialdomainprefix'
+                Variable    = '%initialdomainprefix%'
+                Description = 'The tenant initial domain name without its onmicrosoft suffix'
+                Type        = 'reserved'
+                Category    = 'tenant'
+            },
+            @{
                 Name        = 'globaladminsid'
                 Variable    = '%globaladminsid%'
                 Description = 'The tenant Global Administrator role SID, from the cached directory roles'
@@ -231,9 +238,10 @@ function Invoke-ListCustomVariables {
         # in it resolves against whichever tenant it lands on. So a caller editing one needs every
         # variable *name* that exists anywhere, not the set belonging to whichever tenant happens to
         # be selected. Values are deliberately not returned here: they differ per tenant, so there is
-        # no single correct one to show.
+        # no single correct one to show. Only names from tenants the caller's roles cover are listed.
         if ($Request.Query.allTenants -eq $true) {
-            $EveryCustomVariable = Get-CIPPAzDataTableEntity @ReplaceTable
+            $AllCustomRows = @(Get-CIPPAzDataTableEntity @ReplaceTable)
+            $EveryCustomVariable = @($AllCustomRows.Where({ $_.PartitionKey -like 'group:*' })) + @($AllCustomRows.Where({ $_.PartitionKey -notlike 'group:*' }) | Select-CippAllowedTenantData -TenantProperty 'PartitionKey')
             foreach ($Variable in $EveryCustomVariable) {
                 if (-not $Variable.RowKey -or -not $Variable.Value) { continue }
                 # Names already added as reserved or global keep their own description and value.
@@ -260,6 +268,21 @@ function Invoke-ListCustomVariables {
                 $Tenant = Get-Tenants -TenantFilter $TenantFilter
                 $CustomerId = $Tenant.customerId
 
+                # Tenant group values sit between global and tenant; groups that disagree leave the global value.
+                foreach ($Entry in $(if ($CustomerId) { (Get-CIPPTenantGroupVariables -CustomerId $CustomerId).GetEnumerator() })) {
+                    if ($Entry.Value.Conflict -or -not $Entry.Value.Value) { continue }
+                    $VariableMap[$Entry.Key] = @{
+                        Name         = $Entry.Key
+                        Variable     = "%$($Entry.Key)%"
+                        Description  = "Tenant group custom variable ($($Entry.Value.Groups -join ', '))"
+                        Value        = Merge-CIPPListVariableValue -InheritedValue $VariableMap[$Entry.Key].Value -InheritedType $VariableMap[$Entry.Key].VariableType -Value $Entry.Value.Value -VariableType $Entry.Value.VariableType -JoinInherited $Entry.Value.JoinInherited
+                        Type         = 'custom'
+                        VariableType = $Entry.Value.VariableType ?? 'string'
+                        Category     = 'group'
+                        Scope        = $TenantFilter
+                    }
+                }
+
                 # Get variables by customerId
                 $TenantVariables = Get-CIPPAzDataTableEntity @ReplaceTable -Filter "PartitionKey eq '$CustomerId'"
 
@@ -276,7 +299,7 @@ function Invoke-ListCustomVariables {
                                 Name         = $Variable.RowKey
                                 Variable     = "%$($Variable.RowKey)%"
                                 Description  = 'Tenant-specific custom variable'
-                                Value        = $Variable.Value
+                                Value        = Merge-CIPPListVariableValue -InheritedValue $VariableMap[$Variable.RowKey].Value -InheritedType $VariableMap[$Variable.RowKey].VariableType -Value $Variable.Value -VariableType $Variable.VariableType -JoinInherited $Variable.JoinInherited
                                 Type         = 'custom'
                                 VariableType = $Variable.VariableType ?? 'string'
                                 Category     = 'tenant-custom'

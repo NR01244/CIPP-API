@@ -1,7 +1,7 @@
 Function Invoke-ListUsers {
     <#
     .FUNCTIONALITY
-        Entrypoint
+        Entrypoint,TenantGroup
     .ROLE
         Identity.User.Read
     .DESCRIPTION
@@ -25,11 +25,6 @@ Function Invoke-ListUsers {
                 StatusCode = [HttpStatusCode]::BadRequest
                 Body       = @{ Results = 'A specific tenant is required when requesting a single user.' }
             })
-    }
-    # GUID -> display name, first row wins
-    $SkuNames = @{}
-    foreach ($Row in [System.IO.File]::ReadAllText((Join-Path $env:CIPPRootPath 'Config\ConversionTable.csv')) | ConvertFrom-Csv) {
-        if (-not $SkuNames.ContainsKey($Row.GUID)) { $SkuNames[$Row.GUID] = $Row.Product_Display_Name }
     }
 
     # When fetching a single user, use an explicit $select so directory/schema extension properties are
@@ -121,15 +116,26 @@ Function Invoke-ListUsers {
         }
     }
 
+    $UsedSkuIds = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($User in $UserData) { foreach ($Sku in $User.assignedLicenses.skuId) { if ($Sku) { [void]$UsedSkuIds.Add($Sku) } } }
+    $SkuNames = @{}
+    foreach ($Sku in Get-CIPPLicenseSkuName -SkuIds @($UsedSkuIds)) { $SkuNames[$Sku.skuId] = $Sku.displayName }
+
     $GraphRequest = foreach ($User in $UserData) {
         $SkuID = $User.AssignedLicenses.skuid
-        $User | Add-Member -NotePropertyMembers ([ordered]@{
-                onPremisesSyncEnabled = [bool]($User.onPremisesSyncEnabled)
-                username              = ($User.userPrincipalName -split '@' | Select-Object -First 1)
-                Aliases               = ($User.ProxyAddresses -join ', ')
-                LicJoined             = (@(foreach ($Sku in $SkuID) { if ($SkuNames.ContainsKey([string]$Sku)) { $SkuNames[[string]$Sku] } }) -join ', ')
-                primDomain            = @{value = ($User.userPrincipalName -split '@' | Select-Object -Last 1); label = ($User.userPrincipalName -split '@' | Select-Object -Last 1); }
-            }) -Force
+        $UpnParts = $User.userPrincipalName -split '@'
+        $Added = [ordered]@{
+            onPremisesSyncEnabled = [bool]($User.onPremisesSyncEnabled)
+            username              = $UpnParts[0]
+            Aliases               = ($User.ProxyAddresses -join ', ')
+            LicJoined             = (@(foreach ($Sku in $SkuID) { if ($SkuNames.ContainsKey([string]$Sku)) { $SkuNames[[string]$Sku] } }) -join ', ')
+            primDomain            = @{value = $UpnParts[-1]; label = $UpnParts[-1]; }
+        }
+        $Properties = $User.PSObject.Properties
+        foreach ($Name in $Added.Keys) {
+            $Properties.Remove($Name)
+            $Properties.Add([psnoteproperty]::new($Name, $Added[$Name]))
+        }
         $User
     }
 

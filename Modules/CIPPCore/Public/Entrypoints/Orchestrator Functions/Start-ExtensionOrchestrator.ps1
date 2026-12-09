@@ -16,7 +16,7 @@ function Start-ExtensionOrchestrator {
         $Configuration = @{}
     }
 
-    Write-Host 'Started Scheduler for Extensions'
+    Write-Information 'Started Scheduler for Extensions'
 
     # NinjaOne Extension
     if ($Configuration.NinjaOne.Enabled -eq $true) {
@@ -38,6 +38,16 @@ function Start-ExtensionOrchestrator {
                 Invoke-HaloAutoMap -CIPPMapping (Get-CIPPTable -TableName CippMapping) | Out-Null
             } catch {
                 Write-LogMessage -API 'HaloAutoMap' -message "HaloPSA background AutoMap failed: $($_.Exception.Message)" -Sev 'Error'
+            }
+        }
+    }
+
+    if ($Configuration.Syncro.Enabled -eq $true) {
+        if ($PSCmdlet.ShouldProcess('Invoke-SyncroAutoMap')) {
+            try {
+                Invoke-SyncroAutoMap -CIPPMapping (Get-CIPPTable -TableName CippMapping) | Out-Null
+            } catch {
+                Write-LogMessage -API 'SyncroAutoMap' -message "Syncro background AutoMap failed: $($_.Exception.Message)" -Sev 'Error'
             }
         }
     }

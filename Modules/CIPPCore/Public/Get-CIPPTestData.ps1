@@ -38,21 +38,9 @@ function Get-CIPPTestData {
         the TTL. Per-call-site lists measured several times worse than one shared per-type entry.
         Fields belong to the type — see Get-CippTestDataFieldManifest.
 
-    .PARAMETER NoProjection
-        Return every field, ignoring the manifest.
-
-        Required for the custom-script sandbox (Get-CippSandboxData): those scripts are
-        customer-authored, so the fields they read are unknowable and a manifest built from our
-        own tests would silently hand them incomplete records. Any caller fetching data on behalf
-        of code we did not write must pass this.
-
     .EXAMPLE
         Get-CIPPTestData -TenantFilter $Tenant -Type 'Users'
-        Normal use: the manifest decides the fields. This is what tests should do.
-
-    .EXAMPLE
-        Get-CIPPTestData -TenantFilter $Tenant -Type 'Users' -NoProjection
-        Every field. For callers serving code we did not author.
+        Normal use: the manifest decides the fields. Custom-script sandbox data uses it too.
 
     .NOTES
         Verifying a change: "0 errored" proves nothing, because the failure modes here are silent
@@ -76,12 +64,13 @@ function Get-CIPPTestData {
         [Parameter(Mandatory = $false)]
         [string[]]$Fields,
 
-        [Parameter(Mandatory = $false)]
-        [switch]$NoProjection,
-
         # Emit records page by page without caching them; for one-pass reads of fields too large to keep
         [Parameter(Mandatory = $false)]
-        [switch]$Stream
+        [switch]$Stream,
+
+        # Read only the records with these ids, without caching them; for lookups of a few records with fields too large to keep
+        [Parameter(Mandatory = $false)]
+        [string[]]$Id
     )
 
     # Enforce tenant lock when running inside custom script execution
@@ -94,10 +83,7 @@ function Get-CIPPTestData {
     }
 
     # Resolve the field set: an explicit -Fields wins, otherwise consult the per-type manifest.
-    # -NoProjection suppresses both (the sandbox path must never receive projected records).
-    $EffectiveFields = if ($NoProjection) {
-        $null
-    } elseif ($Fields) {
+    $EffectiveFields = if ($Fields) {
         $Fields
     } else {
         Get-CippTestDataFieldManifest -Type $Type
@@ -106,6 +92,12 @@ function Get-CIPPTestData {
     # Normalize the field set (sorted + de-duplicated) so that callers asking for the same
     # fields in a different order share one cache entry instead of parsing twice.
     $NormalizedFields = if ($EffectiveFields) { @($EffectiveFields | Sort-Object -Unique) } else { $null }
+
+    if ($PSBoundParameters.ContainsKey('Id')) {
+        $Request = @{ TenantFilter = $TenantFilter; Type = $Type; Id = $Id }
+        if ($NormalizedFields) { $Request.Fields = $NormalizedFields }
+        return New-CIPPDbRequest @Request
+    }
 
     $CacheKey = if ($NormalizedFields) {
         '{0}|{1}|{2}' -f $TenantFilter, $Type, ($NormalizedFields -join ',')

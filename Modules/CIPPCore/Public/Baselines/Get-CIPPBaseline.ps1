@@ -49,8 +49,9 @@ function Get-CIPPBaseline {
     $IdentityDefinitions = @{}
     if ($ResolveIdentityLabels) {
         foreach ($Definition in $AllDefinitions) {
+            if (-not $Definition.instanceIdentity) { continue }
             $IdentityType = "$($Definition.variables.$($Definition.instanceIdentity).type)"
-            if ($Definition.instanceIdentity -and $IdentityType -in @('autoComplete', 'select')) {
+            if ($IdentityType -in @('autoComplete', 'select')) {
                 $IdentityDefinitions[$Definition.name] = @{
                     Variable  = $Definition.instanceIdentity
                     Partition = "$($Definition.identity.partition ?? $Definition.remediate.executor)"
@@ -151,6 +152,8 @@ function Get-CIPPBaseline {
     foreach ($Tenant in $AllTenants) {
         if ($Tenant.defaultDomainName) { $TenantNames[$Tenant.defaultDomainName] = $Tenant.displayName }
     }
+    # Stored tenant values are customerIds, or domains on older saves: both read as the current default domain.
+    $TenantLookup = Get-CIPPTenantLookup -Tenants $AllTenants
 
     foreach ($RolloutRow in $RolloutRows) {
         # One corrupted baseline must never take down the whole list: log and show the rest.
@@ -164,7 +167,7 @@ function Get-CIPPBaseline {
             $ExpandedExcludedTenants = @($ExcludedTenants | ForEach-Object {
                     $Value = $_
                     $Group = $Groups | Where-Object { $_.Id -eq $Value } | Select-Object -First 1
-                    if ($Group) { $Group.Members.defaultDomainName } else { $Value }
+                    if ($Group) { $Group.Members.defaultDomainName } else { $TenantLookup["$Value"].defaultDomainName ?? $Value }
                 } | Select-Object -Unique)
 
             # The standards per stage come from the delta rows for this baseline.
@@ -181,7 +184,7 @@ function Get-CIPPBaseline {
                 $Expansions = @($StageDeltas | ForEach-Object { & $ExpandDeltaConfigs $_ })
                 $StageConfigs = [System.Collections.Generic.List[object]]::new()
                 $SeenInstances = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-                foreach ($Expansion in @($Expansions | Where-Object { -not $_.FannedOut }) + @($Expansions | Where-Object { $_.FannedOut })) {
+                foreach ($Expansion in @($Expansions.Where({ -not $_.FannedOut })) + @($Expansions.Where({ $_.FannedOut }))) {
                     foreach ($Config in $Expansion.Configs) {
                         if ($SeenInstances.Add("$($Config.instance)")) { $StageConfigs.Add($Config) }
                     }
@@ -189,7 +192,11 @@ function Get-CIPPBaseline {
                 [PSCustomObject]@{
                     name            = $StageDefinition.name
                     logic           = $StageDefinition.logic
-                    conditions      = @($StageDefinition.conditions)
+                    conditions      = @(@($StageDefinition.conditions).Where({ $_.type }))
+                    conditionGroups = @(foreach ($Group in @($StageDefinition.conditionGroups)) {
+                            $GroupConditions = @(@($Group.conditions).Where({ $_.type }))
+                            if ($GroupConditions.Count -gt 0) { [PSCustomObject]@{ logic = $Group.logic ?? 'and'; conditions = $GroupConditions } }
+                        })
                     # Enumerated explicitly: member access on an empty array yields a lone $null.
                     standards       = @($StageConfigs | ForEach-Object { $_.instance })
                     standardsConfig = @($StageConfigs)
@@ -200,7 +207,15 @@ function Get-CIPPBaseline {
             # Assignment derives from the delta scopes: unique (scope, scopeId) pairs.
             # scopeId is the stable key (group ID / tenant domain); scopeName is for display.
             $AssignmentScopes = @($Deltas | ForEach-Object {
-                    [PSCustomObject]@{ scope = $_.scope; scopeId = $_.scopeId; scopeName = ($_.scopeName ?? $_.scopeId) }
+                    if ($_.scope -eq 'tenant') {
+                        $Domain = $TenantLookup["$($_.scopeId)"].defaultDomainName ?? $_.scopeId
+                        [PSCustomObject]@{ scope = $_.scope; scopeId = $Domain; scopeName = $Domain }
+                    } else {
+                        # A group keeps its ID through a rename, so its current name wins over the one saved with the baseline
+                        $ScopeId = $_.scopeId
+                        $CurrentName = if ($_.scope -eq 'group') { $Groups.Where({ $_.Id -eq $ScopeId }, 'First')[0].Name }
+                        [PSCustomObject]@{ scope = $_.scope; scopeId = $ScopeId; scopeName = ($CurrentName ?? $_.scopeName ?? $ScopeId) }
+                    }
                 } | Sort-Object -Property scope, scopeId -Unique)
             $AssignedTenants = @($AssignmentScopes | ForEach-Object {
                     if ($_.scope -eq 'allTenants') { 'AllTenants' } else { $_.scopeName }
@@ -212,6 +227,17 @@ function Get-CIPPBaseline {
             try { if ($RolloutRow.assignedTo) { $AssignedTo = @($RolloutRow.assignedTo | ConvertFrom-Json -ErrorAction Stop) } } catch { }
             $ExcludedTo = @()
             try { if ($RolloutRow.excludedTo) { $ExcludedTo = @($RolloutRow.excludedTo | ConvertFrom-Json -ErrorAction Stop) } } catch { }
+            foreach ($Option in @($AssignedTo) + @($ExcludedTo)) {
+                $Tenant = $TenantLookup["$($Option.value)"]
+                if ($Tenant -and $Option.value -ne $Tenant.defaultDomainName) {
+                    $Option.value = $Tenant.defaultDomainName
+                    $Option.label = '{0} ({1})' -f $Tenant.displayName, $Tenant.defaultDomainName
+                }
+                if ($Option.type -eq 'Group') {
+                    $GroupName = $Groups.Where({ $_.Id -eq $Option.value }, 'First')[0].Name
+                    if ($GroupName) { $Option.label = $GroupName }
+                }
+            }
             $Assignments = @($AssignmentScopes | ForEach-Object {
                     if ($_.scope -eq 'allTenants') {
                         [PSCustomObject]@{ value = 'AllTenants'; label = '*All Tenants* (AllTenants)'; type = 'Tenant' }
@@ -228,7 +254,7 @@ function Get-CIPPBaseline {
             # Posture summary: multiple stages = Staged; otherwise Remediate/Report from the deltas.
             $RemediationPosture = if ($Stages.Count -gt 1) {
                 'Staged'
-            } elseif (@($Deltas | Where-Object { -not [bool]$_.remediateEnabled }).Count -gt 0) {
+            } elseif (@($Deltas.Where({ -not [bool]$_.remediateEnabled })).Count -gt 0) {
                 'Report'
             } else {
                 'Remediate'
@@ -247,13 +273,33 @@ function Get-CIPPBaseline {
                     [int64]$EnteredStageAt
                 } else { $null }
                 $NextStageDef = if ($CurrentStage -lt $Stages.Count) { $Stages[$CurrentStage] } else { $null }
-                $TimeCondition = $NextStageDef.conditions | Where-Object { $_.type -eq 'time' } | Select-Object -First 1
+                # A tenant outside the group an AND condition set requires cannot be moved into the
+                # stage until it joins - unless another set (say a lone manual approval) is open to it.
+                $Sets = @(@([PSCustomObject]@{ logic = $NextStageDef.logic; conditions = @($NextStageDef.conditions) }) + @($NextStageDef.conditionGroups)).Where({ $_ -and @($_.conditions).Where({ $_ }).Count -gt 0 })
+                $GroupBlocked = $Sets.Count -gt 0
+                # A stage saved before conditions were required can only be reached by a manual move.
+                $ManualAdvance = $null -ne $NextStageDef -and $Sets.Count -eq 0
+                foreach ($Set in $Sets) {
+                    $SetBlocked = $false
+                    if ($Set.logic -ne 'or') {
+                        foreach ($Condition in @($Set.conditions).Where({ $_.type -eq 'group' })) {
+                            $GroupKey = "$($Condition.group.value ?? $Condition.group)"
+                            $Group = $Groups.Where({ $_.Id -eq $GroupKey -or $_.Name -eq $GroupKey }, 'First')[0]
+                            if (@($Group.Members.defaultDomainName) -notcontains $TenantDomain) { $SetBlocked = $true }
+                        }
+                    }
+                    if ($SetBlocked) { continue }
+                    $GroupBlocked = $false
+                    if (@($Set.conditions).Where({ $_.type -eq 'manual' }).Count -gt 0) { $ManualAdvance = $true }
+                }
+                $TimeCondition = @(foreach ($Set in $Sets) { @($Set.conditions) }).Where({ $_.type -eq 'time' }, 'First')[0]
                 $EstimatedAdvanceAt = if ($TimeCondition -and $EnteredStageAt) {
                     $Multiplier = if ($TimeCondition.unit -eq 'weeks') { 7 } else { 1 }
                     $EnteredStageAt + ([int64]$TimeCondition.days * $Multiplier * 86400)
                 } else { $null }
                 [PSCustomObject]@{
                     tenantFilter       = $TenantDomain
+                    customerId         = $TenantLookup[$TenantDomain].customerId
                     tenantName         = $TenantNames[$TenantDomain] ?? $TenantDomain
                     currentStage       = $CurrentStage
                     totalStages        = $Stages.Count
@@ -262,7 +308,8 @@ function Get-CIPPBaseline {
                     nextStage          = $NextStageDef
                     nextStageName      = $NextStageDef.name
                     estimatedAdvanceAt = $EstimatedAdvanceAt
-                    manualAdvance      = [bool]($NextStageDef.conditions | Where-Object { $_.type -eq 'manual' })
+                    groupBlocked       = $GroupBlocked
+                    manualAdvance      = $ManualAdvance
                 }
             }
 
@@ -272,23 +319,29 @@ function Get-CIPPBaseline {
             # tenant: no state, no work items, no resolved rows.
             $StateRows = Get-CIPPAzDataTableEntity @StateTable -Filter "PartitionKey eq '$SafeGuid'"
             $TenantStates = [System.Collections.Generic.List[object]]::new()
-            foreach ($State in $StateRows) {
-                if ("$($State.RowKey)" -eq 'Exported Template') { continue }
-                $TenantStates.Add((& $NewState $State.RowKey ([int]($State.currentStage ?? 1)) $State.enteredStageAt))
-            }
 
-            # Every assigned tenant without a state row defaults to stage 1 since assignment.
             # Groups expand by ID so renames never detach members.
             $AssignedDomains = foreach ($Assignment in $AssignmentScopes) {
                 if ($Assignment.scope -eq 'allTenants') {
                     $AllTenants.defaultDomainName
                 } elseif ($Assignment.scope -eq 'group') {
                     ($Groups | Where-Object { $_.Id -eq $Assignment.scopeId } | Select-Object -First 1).Members.defaultDomainName
-                } else {
+                } elseif ($TenantLookup.ContainsKey("$($Assignment.scopeId)")) {
                     $Assignment.scopeId
                 }
             }
             $AssignedDomains = @($AssignedDomains | Where-Object { $_ -and $_ -ne 'Exported Template' -and $ExpandedExcludedTenants -notcontains $_ } | Select-Object -Unique)
+
+            # customerId-keyed rows first: they win over a row an older save keyed by domain.
+            foreach ($State in @($StateRows | Sort-Object -Property { $TenantLookup["$($_.RowKey)"].customerId -ne "$($_.RowKey)" })) {
+                $Domain = $TenantLookup["$($State.RowKey)"].defaultDomainName ?? "$($State.RowKey)"
+                # A state row outlives its assignment: it only counts while the tenant is still assigned.
+                if ($AssignedDomains -notcontains $Domain) { continue }
+                if ($TenantStates.tenantFilter -contains $Domain) { continue }
+                $TenantStates.Add((& $NewState $Domain ([int]($State.currentStage ?? 1)) $State.enteredStageAt))
+            }
+
+            # Every assigned tenant without a state row defaults to stage 1 since assignment.
             foreach ($Domain in $AssignedDomains) {
                 if ($TenantStates.tenantFilter -notcontains $Domain) {
                     $TenantStates.Add((& $NewState $Domain 1 $RolloutRow.updatedAt))
@@ -300,7 +353,7 @@ function Get-CIPPBaseline {
             $Occupancy = foreach ($Stage in $Stages) {
                 $StageNumber++
                 $CurrentNumber = $StageNumber
-                $InStage = @($TenantStates | Where-Object { $_.currentStage -eq $CurrentNumber })
+                $InStage = @(@($TenantStates).Where({ $_.currentStage -eq $CurrentNumber }))
                 $NextAdvanceAt = ($InStage.estimatedAdvanceAt | Where-Object { $_ } | Sort-Object | Select-Object -First 1)
                 [PSCustomObject]@{
                     stage          = $CurrentNumber
@@ -332,6 +385,11 @@ function Get-CIPPBaseline {
                 isSynced           = ($IsRepoSource -and ![string]::IsNullOrEmpty($RolloutRow.SHA))
                 sourceUrl          = $(if ($IsRepoSource) { Get-CIPPTemplateSourceUrl -Source $RolloutRow.Source -SourcePath $RolloutRow.SourcePath -Repos $Repos } else { $null })
                 hasLocalChanges    = $(if ($IsRepoSource) { [bool]$RolloutRow.LocalChanges } else { $null })
+                isManaged          = ![string]::IsNullOrEmpty($RolloutRow.ManagedId)
+                managedId          = $RolloutRow.ManagedId
+                managedVersion     = $RolloutRow.ManagedVersion
+                managedKind        = $RolloutRow.ManagedKind
+                managedRequestId   = $RolloutRow.ManagedRequestId
                 standardsCount     = $UniqueStandards.Count
                 stageNames         = @($Stages.name)
                 stages             = $Stages

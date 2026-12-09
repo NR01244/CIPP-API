@@ -17,7 +17,10 @@ function Invoke-ExecCloneTemplate {
     $Type = $Request.Query.Type ?? $Request.Body.Type
     $StatusCode = [HttpStatusCode]::OK
 
-    if ($GUID -and $Type) {
+    if ($Type -and $Type -notin 'CATemplate', 'IntuneTemplate') {
+        $StatusCode = [HttpStatusCode]::BadRequest
+        $body = @{ Results = @{ state = 'error'; resultText = 'Only Conditional Access and Intune templates can be cloned' } }
+    } elseif ($GUID -and $Type) {
         $Table = Get-CIPPTable -tablename templates
         $SafeType = ConvertTo-CIPPODataFilterValue -Value $Type -Type String
         $SafeGUID = ConvertTo-CIPPODataFilterValue -Value $GUID -Type String
@@ -41,6 +44,12 @@ function Invoke-ExecCloneTemplate {
             }
             if ($Template.SHA) {
                 $Template.SHA = $null
+            }
+            if ($Template.SourcePath) {
+                $Template.SourcePath = $null
+            }
+            if ($Template.ManualImport) {
+                $Template.ManualImport = $null
             }
             try {
                 Add-CIPPAzDataTableEntity @Table -Entity $Template

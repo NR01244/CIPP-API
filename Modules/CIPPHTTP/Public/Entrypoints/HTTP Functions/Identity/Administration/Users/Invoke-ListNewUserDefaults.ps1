@@ -10,7 +10,7 @@ function Invoke-ListNewUserDefaults {
     [CmdletBinding()]
     param($Request, $TriggerMetadata)
 
-    Write-Host 'Listing New User Default Templates'
+    Write-Information 'Listing New User Default Templates'
 
     # Get the TenantFilter from query parameters
     $TenantFilter = $Request.Query.TenantFilter
@@ -40,6 +40,12 @@ function Invoke-ListNewUserDefaults {
             Write-Warning "Failed to process User Default template: $($row.RowKey) - $($_.Exception.Message)"
         }
     }
+
+    # Templates for all tenants stay visible to everyone; a tenant's own templates only to callers with that tenant.
+    $Templates = @(
+        @($Templates).Where({ $_.tenantFilter -eq 'AllTenants' })
+        @($Templates).Where({ $_.tenantFilter -ne 'AllTenants' }) | Select-CippAllowedTenantData -TenantProperty 'tenantFilter'
+    )
 
     # Filter by tenant if TenantFilter is provided
     if ($TenantFilter) {
